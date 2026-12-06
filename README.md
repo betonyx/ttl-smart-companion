@@ -4,6 +4,12 @@
 
 > Desarrollado con **Antigravity AI**.
 
+## Capturas
+
+| Panel Principal | Editor de Overlay 9:16 | Vista en Stream (OBS) |
+| :---: | :---: | :---: |
+| ![Panel Principal](docs/images/main.png) | ![Editor de Overlay](docs/images/overlay-editor.png) | ![Vista en Stream](docs/images/stream-preview.jpg) |
+
 Compañero de escritorio nativo y ligero para **TikTok Live** y **Spotify** hecho con **Tauri v2 (Rust)**, con **Editor de Overlay 9:16 estilo OBS Studio**, **TTS (Texto a Voz)**, **Cola de Música**, **Múltiples Metas**, **Top Tier**, **Presets** y sistema extensible de **Addons**.
 
 ---

@@ -4,6 +4,12 @@
 
 > Built with **Antigravity AI**.
 
+## Screenshots
+
+| Main Dashboard | 9:16 Overlay Editor | Stream Preview (OBS) |
+| :---: | :---: | :---: |
+| ![Main Dashboard](docs/images/main.png) | ![Overlay Editor](docs/images/overlay-editor.png) | ![Stream Preview](docs/images/stream-preview.jpg) |
+
 A lightweight, native desktop companion for **TikTok Live** and **Spotify** built with **Tauri v2 (Rust)**, featuring an **OBS Studio–inspired 9:16 Overlay Editor**, **Text-to-Speech (TTS)**, **Music Queue**, **Multi-Goals**, **Top Tier widgets**, **Presets**, and an extensible **Addons SDK**.
 
 ---
