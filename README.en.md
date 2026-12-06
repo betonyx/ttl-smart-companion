@@ -1,14 +1,46 @@
-# TTL Smart Companion
+<p align="center">
+  <img src="docs/images/logo.png" width="340" alt="TTL Smart Companion" />
+</p>
 
-**English** | [Español (MX)](README.md) | [Addons Developer Guide](docs/ADDONS.md)
+<p align="center">
+  <strong>English</strong> | <a href="README.md">Español (MX)</a> | <a href="docs/ADDONS.md">Addons Developer Guide</a>
+</p>
 
-> Built with **Antigravity AI**.
+<p align="center">
+  <a href="https://github.com/betonyx/ttl-smart-companion/releases/latest"><img src="https://img.shields.io/github/v/release/betonyx/ttl-smart-companion?style=for-the-badge&color=ff2d55" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge" alt="License GPLv3" /></a>
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20ARM%20%7C%20Linux-222222?style=for-the-badge" alt="Platforms" />
+</p>
+
+<p align="center">
+  A lightweight, native desktop companion for <strong>TikTok Live</strong> and <strong>Spotify</strong> built with <strong>Tauri v2 (Rust)</strong>.<br/>
+  OBS-inspired 9:16 Overlay Editor, Text-to-Speech (TTS), Interactive Music Queue, Multi-Goals, Live Buddies, and an extensible Addons SDK.<br/>
+  <sub>Built with <strong>Antigravity AI</strong>.</sub>
+</p>
+
+---
 
 ## Screenshots
 
-| Main Dashboard | 9:16 Overlay Editor | Stream Preview (OBS) |
-| :---: | :---: | :---: |
-| ![Main Dashboard](docs/images/main.png) | ![Overlay Editor](docs/images/overlay-editor.png) | ![Stream Preview](docs/images/stream-preview.jpg) |
+<p align="center">
+  <img src="docs/images/main.png" width="49%" alt="Main Dashboard" />
+  <img src="docs/images/overlay-editor.png" width="49%" alt="9:16 Overlay Editor" />
+</p>
+<p align="center">
+  <img src="docs/images/stream-preview.jpg" width="65%" alt="Stream Preview (OBS)" />
+</p>
+
+<details>
+  <summary>View all settings tabs (General, TTS & Music, Live Buddies)</summary>
+  <br/>
+  <p align="center">
+    <img src="docs/images/general.png" width="49%" alt="General & Connections" />
+    <img src="docs/images/tts-music.png" width="49%" alt="TTS & Music" />
+  </p>
+  <p align="center">
+    <img src="docs/images/live-buddies.png" width="65%" alt="Live Buddies" />
+  </p>
+</details>
 
 A lightweight, native desktop companion for **TikTok Live** and **Spotify** built with **Tauri v2 (Rust)**, featuring an **OBS Studio–inspired 9:16 Overlay Editor**, **Text-to-Speech (TTS)**, **Music Queue**, **Multi-Goals**, **Top Tier widgets**, **Presets**, and an extensible **Addons SDK**.
 
