@@ -1,74 +1,72 @@
 # TTL Smart Companion
 
-[Español (MX)](README.es-MX.md) | **English** | [Addons Developer Guide](docs/ADDONS.md) | [GitHub Setup Guide](docs/GITHUB_SETUP.es-MX.md)
+**Español (MX)** | [English](README.en.md) | [Guía de Addons](docs/ADDONS.es-MX.md)
 
-A lightweight, native desktop companion for **TikTok Live** and **Spotify** built with **Tauri v2 (Rust)**, featuring an **OBS Studio–inspired 9:16 Overlay Editor**, **Text-to-Speech (TTS)**, **Music Queue**, **Multi-Goals**, **Top Tier widgets**, **Presets**, and an extensible **Addons SDK**.
+> Desarrollado con **Antigravity AI**.
 
----
-
-## Features
-
-- **TikTok Live & Spotify Music Queue**
-  - Viewers request songs using configurable commands (`!rola`, `!sr`, `!song` — strict prefix match at message start).
-  - Duplicate prevention (`Also requested by @user1, @user2, @user3...`) and optional **No Stream Repeats** rule.
-  - Host **Play/Pause**, **Next**, **Skip**, **Ban**, **Clear**, and bulk selection.
-- **Text-to-Speech (TTS)**
-  - Reads live comments/gifts with cooldowns, blocked words, muted users, command filtering, and **instant stop** when disabled.
-- **OBS Studio–Style 9:16 Overlay (`http://127.0.0.1:8890/overlay`)**
-  - Responsive 9:16 preview with rulers, TikTok Safe Zone guides, lock/visibility/delete per panel, and multiple scene profiles (`?scene=Name`).
-  - **Multi-Goal** bars (up to 5: Followers, Coins/Gifts, Likes, or Manual).
-  - **Top Tier** widget (Top 3 Stream Overall, Top Gifters, Top Likes, Top Watch Time, or Latest Follower).
-  - **AlertBox** with per-event GIF/Image, audio, accent color, and enter/exit animations.
-- **Presets & Addons**
-  - Save, Load, and Save As presets in `presets/*.json` (excluding installed addon states).
-  - Built-in example addons in `addons/`:
-    - **Live Buddies** (`addons/live-buddies`): arcade-style walking pixel/GIF viewer buddies with 3 gift tiers, goal dance, Top 3 pin, and `!jump`/`!sit`/`!dance`.
-    - **Japanese & Chinese Locales** (`addons/ja-zh-locales`): adds `日本語 (JP)` and `中文 (简体)`.
+Compañero de escritorio nativo y ligero para **TikTok Live** y **Spotify** hecho con **Tauri v2 (Rust)**, con **Editor de Overlay 9:16 estilo OBS Studio**, **TTS (Texto a Voz)**, **Cola de Música**, **Múltiples Metas**, **Top Tier**, **Presets** y sistema extensible de **Addons**.
 
 ---
 
-## Installation
+## Funciones principales
 
-### Prerequisites (All Platforms)
-1. **Python 3.10+** installed and available in your `PATH`.
-2. **TikTokLive** Python package (separate subprocess; licensed under Modified AGPL-3.0 by its authors):
-   - **Windows:** run `install_deps.bat` (or `python -m pip install -r requirements.txt`)
-   - **macOS / Linux:** run `chmod +x install_deps.sh && ./install_deps.sh` (or `python3 -m pip install -r requirements.txt`)
-3. **Spotify Developer App** (free): create an app at <https://developer.spotify.com/dashboard> with Redirect URI `http://127.0.0.1:8888/callback`.
+- **Cola de Música (TikTok Live + Spotify)**
+  - Los espectadores piden rolas con comandos configurables (`!rola`, `!sr`, `!song` — validado estrictamente al inicio del comentario).
+  - Control de duplicadas (*"También pedida por @u1, @u2, @u3..."*) y opción **No repetir en directo**.
+  - Botones de **Pausar/Reanudar**, **Siguiente**, **Saltar**, **Banear**, **Limpiar** y selección múltiple.
+- **TTS (Voz)**
+  - Lee comentarios y regalos con cooldown, palabras bloqueadas, usuarios silenciados y **corte inmediato** al desactivar TTS.
+- **Overlay 9:16 estilo OBS Studio (`http://127.0.0.1:8890/overlay`)**
+  - Previsualización proporcional 9:16, reglas, zona segura de TikTok, visibilidad/bloqueo/eliminación por panel y múltiples escenas (`?scene=Nombre`).
+  - **Metas múltiples** (hasta 5: Seguidores, Monedas/Regalos, Likes o Manual).
+  - Widget **Top Tier** (Top 3 del directo, Top Donaciones, Top Likes, Top Tiempo en pantalla o Último Seguidor).
+  - **AlertBox** con GIF/Imagen, audio, color de acento y animaciones independientes.
+- **Presets y Addons**
+  - **Guardar**, **Cargar** y **Guardar como** en `presets/*.json` (sin tocar tu configuración de addons).
+  - Addons incluidos en `addons/`:
+    - **Live Buddies** (`addons/live-buddies`): personajes pixel-art/GIF estilo arcade con 3 tiers de regalo, baile al cumplir meta, Top 3 fijo en dorado y comandos `!jump` / `!sit` / `!dance`.
+    - **Japanese & Chinese Locales** (`addons/ja-zh-locales`): agrega `日本語 (JP)` y `中文 (简体)`.
 
-### Platform Installers (GitHub Releases)
-Download the latest installer from the **Releases** page:
-- **Windows (x64):** `.msi` or `.exe` installer.
+---
+
+## Instalación
+
+### Requisitos previos (Windows, macOS ARM y Linux)
+1. **Python 3.10+** instalado en el sistema.
+2. Librería **TikTokLive** de Python (se ejecuta como subproceso separado; licencia Modified AGPL-3.0 de sus autores):
+   - **Windows:** ejecuta `install_deps.bat` (o `python -m pip install -r requirements.txt`)
+   - **macOS / Linux:** ejecuta `chmod +x install_deps.sh && ./install_deps.sh` (o `python3 -m pip install -r requirements.txt`)
+3. **App gratuita de Spotify Developer:** créala en <https://developer.spotify.com/dashboard> con Redirect URI `http://127.0.0.1:8888/callback`.
+
+### Instaladores (GitHub Releases)
+Descarga el instalador correspondiente desde **Releases**:
+- **Windows (x64):** `.msi` o `.exe`.
 - **macOS ARM (Apple Silicon M1/M2/M3/M4):** `.dmg` (`aarch64-apple-darwin`).
-  > If macOS warns about an unidentified developer on unsigned builds, run: `xattr -cr "/Applications/TTL Smart Companion.app"`
-- **Linux (x64):** `.AppImage` or `.deb` (`sudo apt install speech-dispatcher` recommended for TTS).
+  > Si macOS bloquea la app por no estar firmada, ejecuta en Terminal: `xattr -cr "/Applications/TTL Smart Companion.app"`
+- **Linux (x64):** `.AppImage` o `.deb` (se recomienda `sudo apt install speech-dispatcher` para TTS).
 
 ---
 
-## Quick Start
+## Guía rápida de uso
 
-1. Launch **TTL Smart Companion** and open **Settings → General**.
-2. Enter your **Spotify Client ID** & **Client Secret**, then click **Save & Authorize**.
-3. Enter your **TikTok Username** (without `@`). *(Leave Session ID empty unless TikTok restricts anonymous reading).*
-4. Open **Settings → Overlay**, arrange your panels on the 9:16 canvas, and click the **Link (`🔗`)** button to copy your scene URL (`http://127.0.0.1:8890/overlay?scene=Default`).
-5. In **OBS Studio**, add a **Browser Source** with width `1080` and height `1920`, paste the URL, and start streaming!
+1. Abre **TTL Smart Companion** y entra a **Opciones → General**.
+2. Pon tu **Spotify Client ID** y **Client Secret**, y haz clic en **Guardar y autorizar Spotify**.
+3. Escribe tu **Usuario de TikTok** (sin `@`). *(Deja Session ID vacío salvo que TikTok restrinja la lectura anónima).*
+4. En **Opciones → Overlay**, acomoda tus paneles en el lienzo 9:16 y haz clic en el ícono de **enlace (`🔗`)** para copiar la URL (`http://127.0.0.1:8890/overlay?scene=Default`).
+5. En **OBS Studio**, agrega una fuente **Navegador** de `1080 × 1920`, pega la URL y ¡listo!
 
 ---
 
-## Building from Source
+## Compilar desde código fuente
 
-Requires **Rust** (`rustup.rs`) and Tauri CLI (`cargo install tauri-cli`):
+Requiere **Rust** (`rustup.rs`) y Tauri CLI (`cargo install tauri-cli`):
 ```bash
 cargo tauri build
 ```
-On Linux, install WebKit/TTS dev headers first:
-```bash
-sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libspeechd-dev speech-dispatcher
-```
 
 ---
 
-## License
+## Licencia
 
-Licensed under **GNU GPL v3.0** with an **Addon Exception** — see [LICENSE](LICENSE).
-Third-party addons using `window.TTLAddons` may be distributed or sold under any license.
+Publicado bajo **GNU GPL v3.0** con **Excepción para Addons de terceros** — consulta [LICENSE](LICENSE).
+Los addons creados usando la API `window.TTLAddons` pueden distribuirse o cobrarse bajo cualquier licencia.
