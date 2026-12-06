@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TTL Smart Companion",
+  "version": "0.2.0",
+  "identifier": "com.ttl.smartcompanion",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "TTL Smart Companion",
+        "url": "index.html",
+        "width": 1020,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 720,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "resources": [
+      "../tiktok_bridge.py",
+      "../requirements.txt",
+      "../install_deps.bat",
+      "../install_deps.sh",
+      "../addons/**/*"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

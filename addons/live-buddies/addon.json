@@ -1,0 +1,9 @@
+{
+  "id": "live-buddies",
+  "name": "Live Buddies",
+  "version": "1.0.0",
+  "description": "Compact walking pixel/GIF viewer buddies with 3 gift tiers, goal dance, top-3 pin, and chat actions.",
+  "author": "TTL Smart Companion",
+  "script": "addon.js",
+  "max_instances": 1
+}

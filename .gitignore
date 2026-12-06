@@ -1,0 +1,10 @@
+src-tauri/target/
+*.log
+config.json
+tokens.json
+banned_songs.json
+tts_moderation.json
+overlay_assets/
+presets/
+.DS_Store
+Thumbs.db

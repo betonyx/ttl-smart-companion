@@ -1,0 +1,23 @@
+TTL Smart Companion
+Copyright (C) 2026 TTL Smart Companion Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Full license text: https://www.gnu.org/licenses/gpl-3.0.txt
+
+---------------------------------------------------------------------------
+ADDITIONAL PERMISSION — THIRD-PARTY ADDONS EXCEPTION (GPLv3 Section 7)
+---------------------------------------------------------------------------
+As a special exception to the terms and conditions of the GNU General Public
+License version 3.0, you are permitted to create, distribute, license, and
+sell independent third-party Addons (placed under the `addons/` directory)
+that interact with TTL Smart Companion solely through its public `TTLAddons`
+JavaScript API and `addon.json` manifest format, under any license of your
+choice (including proprietary or commercial licenses), without requiring
+those Addons to be licensed under the GNU GPL v3.
+
+Any modified fork of TTL Smart Companion itself (Rust backend, core UI,
+and overlay server) remains governed by the GNU General Public License v3.0.

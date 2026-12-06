@@ -1,0 +1,9 @@
+{
+  "id": "ja-zh-locales",
+  "name": "Japanese & Chinese Locales",
+  "version": "1.0.0",
+  "description": "Adds 日本語 (JP) and 中文 (简体) translations without extra settings tabs.",
+  "author": "TTL Smart Companion",
+  "script": "addon.js",
+  "max_instances": 0
+}

@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TTL Smart Companion</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- LIVE VIEW: 2 COLUMNS (QUEUE LEFT, COMMENTS RIGHT) -->
+      <main id="main-view" class="main-split">
+        <!-- LEFT PANE: QUEUE -->
+        <section class="pane-col">
+          <div class="capsule top-row">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="title-green" data-i18n="now_playing">Now Playing</span>
+              <select id="queue-mode-sel" class="compact-sel">
+                <option value="actual" data-i18n="actual_queue">Actual queue</option>
+                <option value="previous" data-i18n="previous">Previous</option>
+              </select>
+            </div>
+            <button id="btn-toggle-add" class="pill-btn" data-i18n="add_song_btn">+ Add Song</button>
+          </div>
+
+          <div id="add-bar" class="add-bar hidden">
+            <span data-i18n="your_song">Your Song</span>
+            <input id="input-your-song" type="text" placeholder="Song title or artist..." />
+            <button id="btn-add-song" class="pill-btn active-green" data-i18n="add">Add</button>
+          </div>
+
+          <div id="queue-list" class="list-scroll"></div>
+
+          <div class="pane-actions">
+            <div style="display:flex;align-items:center;gap:6px">
+              <button id="btn-checker" class="icon-sq" title="Bulk select"><span class="ico" data-icon="square"></span></button>
+              <button id="btn-play-pause" class="pill-btn"><span class="ico" data-icon="pause"></span><span data-i18n="pause_btn">Pause</span></button>
+              <button id="btn-next-song" class="pill-btn"><span class="ico" data-icon="skip-forward"></span><span data-i18n="next_btn">Next</span></button>
+            </div>
+            <div class="circle-group">
+              <button id="btn-clear" class="pill-btn" data-i18n="clear">Clear</button>
+              <button id="btn-ban" class="pill-btn active-ttl" data-i18n="ban">Ban</button>
+              <button id="btn-skip" class="pill-btn" data-i18n="skip">Skip</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT PANE: COMMENTS SECTION -->
+        <section class="pane-col">
+          <div class="capsule top-row">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="title-ttl" data-i18n="comments">Comments</span>
+              <button id="btn-tts-toggle" class="pill-btn">TTS : OFF</button>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button id="btn-mute-chat" class="pill-btn hidden" data-i18n="mute_user">Mute User</button>
+              <button id="btn-tts-skip" class="pill-btn" data-i18n="skip_voice">Skip Voice</button>
+              <button id="btn-tts-test" class="pill-btn" data-i18n="test">Test</button>
+            </div>
+          </div>
+
+          <div id="comments-list" class="list-scroll"></div>
+        </section>
+      </main>
+
+      <!-- SETTINGS VIEW (3 TABS + ADDON TABS) -->
+      <div id="settings-view" class="settings-shell hidden">
+        <div id="settings-nav" class="settings-nav">
+          <button class="s-tab active" data-stab="general" data-i18n="general">General</button>
+          <button class="s-tab" data-stab="tts-music" data-i18n="tts_and_music">TTS &amp; Music</button>
+          <button class="s-tab" data-stab="overlay" data-i18n="overlay">Overlay</button>
+        </div>
+
+        <!-- TAB 1: GENERAL (Left: Preset + Language + Addons | Right: Connections + Log) -->
+        <div id="stab-general" class="general-grid">
+          <div class="general-col-stack">
+            <div class="s-card">
+              <div class="row-inline">
+                <input id="cfg-preset-name" type="text" class="preset-input" placeholder="Preset name..." />
+                <div style="display:flex;gap:4px;position:relative">
+                  <button id="btn-save-cfg" class="pill-btn active-green" data-i18n="save_cfg">Save</button>
+                  <button id="btn-import-cfg" class="pill-btn" data-i18n="load_cfg">Load</button>
+                  <button id="btn-export-cfg" class="pill-btn" data-i18n="save_as_cfg">Save As</button>
+                  <div id="cfg-preset-menu" class="obs-dropdown hidden" style="right:0;left:auto;min-width:170px"></div>
+                  <input id="cfg-import-file" type="file" accept=".json,application/json" style="display:none" />
+                </div>
+              </div>
+              <div class="row-inline" style="padding-top:4px;border-top:1px solid var(--border-hairline)">
+                <strong style="font-size:12px" data-i18n="language">Language</strong>
+                <select id="cfg-lang" class="compact-sel">
+                  <option value="en">English</option>
+                  <option value="es-MX">Español (MX)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="s-card s-half-scroll">
+              <div class="obs-card-head">
+                <h3 style="border:none;padding:0" data-i18n="addons_section">Addons &amp; Themes</h3>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <select id="cfg-theme-mod" class="compact-sel" title="Theme">
+                    <option value="obs">OBS Studio</option>
+                    <option value="obsidian">Obsidian</option>
+                    <option value="midnight">Midnight</option>
+                  </select>
+                  <button id="btn-load-addon" class="pill-btn active-ttl" data-i18n="load_addon">+ Load Addon</button>
+                  <input id="addon-file-input" type="file" accept=".json,.js" multiple style="display:none" />
+                </div>
+              </div>
+              <p class="muted-hint" data-i18n="addons_hint">Addons can register extra Settings tabs, Overlay widgets, themes, and languages.</p>
+              <div id="addons-list" style="display:flex;flex-direction:column;gap:6px"></div>
+            </div>
+          </div>
+
+          <div class="general-col-stack">
+            <div class="s-card">
+              <h3 data-i18n="connections">Connections</h3>
+              <div class="ov-grid-2">
+                <div class="field"><label data-i18n="sp_client_id">Spotify Client ID</label><input id="cfg-sp-id" type="text" /></div>
+                <div class="field"><label data-i18n="sp_client_secret">Spotify Client Secret</label><input id="cfg-sp-secret" type="password" /></div>
+              </div>
+              <div class="row-inline">
+                <span style="font-size:10px;color:var(--text-muted)">Redirect: 127.0.0.1:8888/callback</span>
+                <button id="btn-sp-auth" class="pill-btn active-green" data-i18n="save_authorize">Save &amp; Authorize</button>
+              </div>
+              <div class="ov-grid-2" style="padding-top:4px;border-top:1px solid var(--border-hairline)">
+                <div class="field"><label data-i18n="tt_username">TikTok Username</label><input id="cfg-tt-user" type="text" placeholder="without @" /></div>
+                <div class="field"><label data-i18n="tt_session">Session ID (Optional)</label><input id="cfg-tt-sid" type="password" /></div>
+              </div>
+            </div>
+
+            <div class="s-card s-half-scroll">
+              <h3 data-i18n="system_log">System Log</h3>
+              <div id="sys-log" class="log-box" style="flex:1;min-height:140px"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: TTS & MUSIC (Left: Songs Settings | Right: TTS) -->
+        <div id="stab-tts-music" class="general-grid hidden">
+          <div class="s-card s-col-scroll">
+            <h3 data-i18n="songs_settings">Songs Settings</h3>
+            <div class="field"><label data-i18n="commands">Commands</label><input id="cfg-cmd" type="text" /></div>
+            <div class="row-inline">
+              <label><input id="cfg-donor-only" type="checkbox" /> <span data-i18n="gifts_only">Gifts Only</span></label>
+              <label><input id="cfg-explicit" type="checkbox" /> <span data-i18n="block_explicit">Block Explicit</span></label>
+              <label><input id="cfg-prevent-dup" type="checkbox" /> <span data-i18n="prevent_dup">No Duplicates</span></label>
+              <label><input id="cfg-prevent-stream-rep" type="checkbox" /> <span data-i18n="prevent_stream_rep">No Stream Repeats</span></label>
+            </div>
+            <div class="row-inline">
+              <span><span data-i18n="max_user">Max/User</span> <input id="cfg-max-songs" class="small-num" type="number" min="1" max="10" /></span>
+              <span><span data-i18n="max_secs">Max Secs</span> <input id="cfg-max-dur" class="small-num" type="number" min="30" max="1200" step="30" /></span>
+            </div>
+            <h3 style="margin-top:6px" data-i18n="banned_songs">Banned Songs</h3>
+            <div id="banned-list" style="display:flex;flex-direction:column;gap:4px"></div>
+          </div>
+
+          <div class="s-card s-col-scroll">
+            <h3>TTS</h3>
+            <div class="row-inline">
+              <label><input id="cfg-tts-en" type="checkbox" /> <span data-i18n="enable_tts">Enable TTS</span></label>
+              <label><input id="cfg-tts-ign" type="checkbox" /> <span data-i18n="ignore_cmds">Ignore ! cmds</span></label>
+              <label><input id="cfg-tts-req" type="checkbox" /> <span data-i18n="require_cmd">Require Cmd</span></label>
+              <label><input id="cfg-tts-names" type="checkbox" /> <span data-i18n="read_names">Read Names</span></label>
+              <label><input id="cfg-tts-strip" type="checkbox" /> <span data-i18n="strip_emojis">Strip Emojis</span></label>
+              <label><input id="cfg-tts-gifts" type="checkbox" /> <span data-i18n="read_gifts">Read Gifts</span></label>
+            </div>
+            <div class="row-inline">
+              <span><span data-i18n="speed">Speed</span> <input id="cfg-tts-rate" class="small-num" type="number" min="0.6" max="1.6" step="0.1" /></span>
+              <span>Vol% <input id="cfg-tts-vol" class="small-num" type="number" min="0" max="100" step="5" /></span>
+              <span>Cooldown <input id="cfg-tts-cd" class="small-num" type="number" min="0" max="60" /></span>
+              <span><span data-i18n="streak_s">Streak(s)</span> <input id="cfg-tts-gdelay" class="small-num" type="number" min="0.5" max="10" step="0.5" /></span>
+              <span><span data-i18n="max_chars">Max Chars</span> <input id="cfg-tts-chars" class="small-num" type="number" min="30" max="300" step="10" /></span>
+            </div>
+            <div class="ov-grid-2">
+              <div class="field"><label data-i18n="tts_cmd">TTS Command</label><input id="cfg-tts-cmd" type="text" /></div>
+              <div class="field"><label data-i18n="blocked_words">Blocked Words</label><input id="cfg-tts-bw" type="text" /></div>
+            </div>
+            <div class="field"><label data-i18n="gift_tpl">Donation Template ({user} {count} {gift} {coins})</label><input id="cfg-tts-gtpl" type="text" /></div>
+            <h3 style="margin-top:6px" data-i18n="muted_users">Muted TTS Users</h3>
+            <div id="muted-list" style="display:flex;flex-direction:column;gap:4px"></div>
+          </div>
+        </div>
+
+        <!-- TAB 3: OVERLAY (OBS Studio Layout) -->
+        <div id="stab-overlay" class="obs-overlay-grid hidden">
+          <!-- LEFT COLUMN: Scene Bar + 9:16 Preview + Bottom Icon/Test Toolbar -->
+          <div class="obs-preview-col">
+            <div class="obs-scene-bar">
+              <span class="obs-lbl" data-i18n="overlay_lbl">OVERLAY:</span>
+              <select id="ov-scene-sel" class="compact-sel" style="flex:1;min-width:0"></select>
+              <button id="btn-scene-dup" class="icon-sq" title="Add / Duplicate Scene"><span class="ico" data-icon="plus"></span></button>
+              <button id="btn-copy-unified" class="icon-sq" title="Copy Scene URL"><span class="ico" data-icon="link"></span></button>
+              <div style="position:relative">
+                <button id="btn-scene-more" class="icon-sq" title="Scene Options"><span class="ico" data-icon="more-horizontal"></span></button>
+                <div id="ov-scene-menu" class="obs-dropdown hidden">
+                  <button id="btn-scene-ren" class="obs-menu-item" data-i18n="rename">Rename</button>
+                  <button id="btn-scene-del" class="obs-menu-item danger" data-i18n="delete">Delete</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="canvas-stage-wrap">
+              <div id="ov-canvas" class="canvas-916">
+                <div id="ov-grid" class="canvas-grid"></div>
+                <div id="ov-bounds" class="tiktok-bounds">
+                  <div class="tb-top">TikTok Top Bar</div>
+                  <div class="tb-bottom">TikTok Chat &amp; Caption Safe Zone</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="obs-bottom-tools">
+              <div class="obs-tool-icons">
+                <button id="btn-ov-center-h" class="icon-sq" title="Center Horizontal"><span class="ico" data-icon="move-horizontal"></span></button>
+                <button id="btn-ov-center-v" class="icon-sq" title="Center Vertical"><span class="ico" data-icon="move-vertical"></span></button>
+                <button id="btn-ov-rulers" class="icon-sq" title="Rulers"><span class="ico" data-icon="grid"></span></button>
+                <button id="btn-ov-bounds" class="icon-sq" title="TikTok Safe"><span class="ico" data-icon="smartphone"></span></button>
+              </div>
+              <div class="obs-test-grid">
+                <button class="pill-btn" onclick="sim('follow')" data-i18n="test_follow">Test Follow</button>
+                <button class="pill-btn" onclick="sim('sub')" data-i18n="test_sub">Test Sub</button>
+                <button class="pill-btn" onclick="sim('gift')" data-i18n="test_gift">Test Gift</button>
+                <button class="pill-btn" onclick="sim('goal_reached')" data-i18n="test_goal">Test Goal</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: PANELS (Sources) + Panel Settings -->
+          <div class="obs-panels-col">
+            <div class="ov-panel obs-sources-dock">
+              <div class="obs-card-head">
+                <span class="ov-panel-title" data-i18n="panels">PANELS</span>
+                <div style="position:relative">
+                  <button id="btn-add-panel" class="icon-sq" title="Add Panel"><span class="ico" data-icon="plus"></span></button>
+                  <div id="ov-add-panel-menu" class="obs-dropdown hidden" style="right:0;left:auto;min-width:190px"></div>
+                </div>
+              </div>
+              <div id="ov-layers" class="ov-layers"></div>
+            </div>
+
+            <div class="ov-sidebar">
+              <!-- Selected Panel Style -->
+              <div class="ov-panel" id="ov-style-panel">
+                <div class="ov-panel-title" id="ov-sel-title">Panel Settings</div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="accent">Accent</span> <input id="ov-w-accent" type="color" /></label>
+                  <label><input id="ov-w-bg" type="checkbox" /> <span data-i18n="background">Background</span></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="opacity">Opacity</span> <input id="ov-w-op" type="range" min="0" max="100" /></label>
+                  <label><span data-i18n="radius">Radius</span> <input id="ov-w-rad" type="range" min="0" max="32" /></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="font">Font</span> <select id="ov-w-font">
+                    <option value="Segoe UI">Segoe UI</option>
+                    <option value="Impact">Impact</option>
+                    <option value="Arial Black">Arial Black</option>
+                    <option value="Consolas">Consolas</option>
+                    <option value="Georgia">Georgia</option>
+                  </select></label>
+                  <label><span data-i18n="size">Size</span> <input id="ov-w-fsize" type="number" min="12" max="48" class="small-num" /></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><input id="ov-w-border" type="checkbox" /> <span data-i18n="border">Border</span></label>
+                  <label><span data-i18n="align">Align</span> <select id="ov-w-align">
+                    <option value="left" data-i18n="left">Left</option>
+                    <option value="center" data-i18n="center">Center</option>
+                    <option value="right" data-i18n="right">Right</option>
+                  </select></label>
+                </div>
+
+                <!-- Music Queue specific -->
+                <div id="ov-w-music-opts" class="ov-grid-2">
+                  <label><span data-i18n="max_songs">Max Songs</span> <input id="ov-w-maxsongs" type="number" min="1" max="10" class="small-num" /></label>
+                  <label><span data-i18n="song_anim">Song Anim</span> <select id="ov-w-anim">
+                    <option value="slide-in">Slide In</option>
+                    <option value="pop">Pop</option>
+                    <option value="glow">Glow</option>
+                    <option value="fade">Fade</option>
+                    <option value="none">None</option>
+                  </select></label>
+                  <label style="grid-column:span 2"><input id="ov-w-also-req" type="checkbox" /> <span data-i18n="show_also_requested">Show Also Requested</span></label>
+                </div>
+
+                <!-- Goal specific (Primary & Extra Goals) -->
+                <div id="ov-w-goal-opts" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+                  <div class="ov-grid-2">
+                    <label><span data-i18n="goal_type">Type</span> <select id="cfg-goal-type">
+                      <option value="followers" data-i18n="gt_followers">Followers</option>
+                      <option value="coins" data-i18n="gt_coins">Coins / Gifts</option>
+                      <option value="likes" data-i18n="gt_likes">Likes</option>
+                      <option value="manual" data-i18n="gt_manual">Manual</option>
+                    </select></label>
+                    <label><input id="cfg-goal-bar" type="checkbox" /> <span data-i18n="show_bar">Progress Bar</span></label>
+                  </div>
+                  <div class="ov-grid-2">
+                    <label><span data-i18n="current">Current</span> <input id="cfg-goal-curr" class="small-num" type="number" min="0" /></label>
+                    <label><span data-i18n="target">Target</span> <input id="cfg-goal-target" class="small-num" type="number" min="1" /></label>
+                  </div>
+                  <div class="field"><label data-i18n="goal_label">Label</label><input id="cfg-goal-label" type="text" /></div>
+                </div>
+
+                <!-- Top Tier specific (Primary & Extra Top Tiers) -->
+                <div id="ov-w-toptier-opts" class="hidden ov-grid-2">
+                  <label style="grid-column:span 2"><span data-i18n="top_tier_mode">Mode</span> <select id="ov-w-ttmode">
+                    <option value="overall" data-i18n="tt_overall">Top 3 Stream (Overall)</option>
+                    <option value="gifts" data-i18n="tt_gifts">Top Gifters</option>
+                    <option value="likes" data-i18n="tt_likes">Top Likes</option>
+                    <option value="watch_time" data-i18n="tt_watch">Top Watch Time</option>
+                    <option value="latest_follower" data-i18n="tt_latest">Latest Follower</option>
+                  </select></label>
+                </div>
+
+                <!-- Addon Widget specific -->
+                <div id="ov-addon-widget-opts" class="hidden"></div>
+              </div>
+
+              <!-- AlertBox Events (Shown ONLY when AlertBox is selected) -->
+              <div class="ov-panel hidden" id="ov-alert-panel">
+                <div class="ov-panel-title" data-i18n="alertbox_events">AlertBox Events</div>
+                <div class="ov-alert-tabs">
+                  <button class="ov-atab active" data-akind="follow" data-i18n="follow">Follow</button>
+                  <button class="ov-atab" data-akind="sub" data-i18n="sub">Sub</button>
+                  <button class="ov-atab" data-akind="gift" data-i18n="gift">Gift</button>
+                  <button class="ov-atab" data-akind="goal_reached" data-i18n="goal">Goal</button>
+                </div>
+                <div class="ov-grid-2">
+                  <label><input id="ov-a-en" type="checkbox" /> <span data-i18n="enabled">Enabled</span></label>
+                  <label><input id="ov-a-tts" type="checkbox" /> <span data-i18n="read_tts">Read TTS</span></label>
+                </div>
+                <div class="ov-asset-row">
+                  <span id="ov-a-img-name" class="ov-asset-lbl">No GIF/Image</span>
+                  <label class="pill-btn ov-file-btn"><span data-i18n="pick_img">Pick GIF/Img</span><input id="ov-a-img-file" type="file" accept="image/*,.gif" hidden /></label>
+                  <button id="ov-a-img-clr" class="icon-sq" title="Clear"><span class="ico" data-icon="x"></span></button>
+                </div>
+                <div class="ov-asset-row">
+                  <span id="ov-a-snd-name" class="ov-asset-lbl">No Sound</span>
+                  <label class="pill-btn ov-file-btn"><span data-i18n="pick_audio">Pick Audio</span><input id="ov-a-snd-file" type="file" accept="audio/*,.mp3,.wav,.ogg" hidden /></label>
+                  <button id="ov-a-snd-play" class="icon-sq" title="Preview"><span class="ico" data-icon="play"></span></button>
+                  <button id="ov-a-snd-clr" class="icon-sq" title="Clear"><span class="ico" data-icon="x"></span></button>
+                </div>
+                <div class="ov-grid-2">
+                  <label>Vol% <input id="ov-a-vol" type="range" min="0" max="100" /></label>
+                  <label><span data-i18n="layout">Layout</span> <select id="ov-a-layout">
+                    <option value="row">Row</option>
+                    <option value="column">Column</option>
+                    <option value="overlap">Overlap</option>
+                  </select></label>
+                </div>
+                <div class="field"><label data-i18n="alert_msg">Message ({name} {gift} {count} {coins})</label><input id="ov-a-msg" type="text" /></div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="duration_s">Duration(s)</span> <input id="ov-a-dur" type="number" min="0.5" max="90" step="0.5" class="small-num" /></label>
+                  <label><span data-i18n="anim_s">Anim(s)</span> <input id="ov-a-asec" type="number" min="0.1" max="3" step="0.05" class="small-num" /></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="font">Font</span> <select id="ov-a-font">
+                    <option value="Impact">Impact</option>
+                    <option value="Segoe UI">Segoe UI</option>
+                    <option value="Arial Black">Arial Black</option>
+                    <option value="Consolas">Consolas</option>
+                  </select></label>
+                  <label><span data-i18n="text_color">Text Color</span> <input id="ov-a-fcol" type="color" /></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="accent">Accent</span> <input id="ov-a-acol" type="color" /></label>
+                  <label><span data-i18n="size">Size</span> <input id="ov-a-fsize" type="number" min="14" max="72" class="small-num" /></label>
+                </div>
+                <div class="ov-grid-2">
+                  <label><input id="ov-a-shadow" type="checkbox" /> <span data-i18n="text_shadow">Text Shadow</span></label>
+                  <span></span>
+                </div>
+                <div class="ov-grid-2">
+                  <label><span data-i18n="enter">Enter</span> <select id="ov-a-enter">
+                    <option value="fade-in-right">Fade In Right</option>
+                    <option value="fade-in-up">Fade In Up</option>
+                    <option value="fade-in">Fade In</option>
+                    <option value="bounce-in">Bounce In</option>
+                    <option value="zoom-in">Zoom In</option>
+                    <option value="none">None</option>
+                  </select></label>
+                  <label><span data-i18n="exit">Exit</span> <select id="ov-a-exit">
+                    <option value="fade-out-right">Fade Out Right</option>
+                    <option value="fade-out-down">Fade Out Down</option>
+                    <option value="fade-out">Fade Out</option>
+                    <option value="zoom-out">Zoom Out</option>
+                    <option value="none">None</option>
+                  </select></label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- DYNAMIC ADDON TAB HOST -->
+        <div id="stab-addon-host" class="s-card s-col-scroll hidden"></div>
+      </div>
+
+      <!-- SHARED PERSISTENT BOTTOM DOCK -->
+      <footer class="bottom-dock">
+        <div class="dock-left">
+          <button id="btn-settings" class="pill-btn"><span class="ico" data-icon="settings"></span><span data-i18n="settings_btn">Settings</span></button>
+          <div class="vol-pill">
+            <span class="ico" data-icon="bell"></span>
+            <span data-i18n="alert_vol">Alert Vol</span>
+            <input id="dock-notif-vol" type="range" min="0" max="100" value="100" />
+            <span id="dock-notif-val" style="min-width:34px;text-align:right">100%</span>
+          </div>
+        </div>
+
+        <div class="dock-right">
+          <span id="status-tiktok" class="dock-status">TIKTOK : OFFLINE</span>
+          <button id="btn-live" class="live-pill">START LIVE</button>
+          <span id="status-spotify" class="dock-status">SPOTIFY : OFFLINE</span>
+        </div>
+      </footer>
+    </div>
+    <script src="main.js"></script>
+  </body>
+</html>
