@@ -20,6 +20,10 @@ pub struct ProfileSwitchEvent {
     pub profile_id: String,
     /// Portable dock layout name associated with this profile.
     pub layout_name: String,
+    /// Whether this profile activates borderless high-contrast VR-HUD Mode.
+    pub vr_hud_mode: bool,
+    /// Addon IDs that should be running while this profile is active.
+    pub desired_addons: Vec<String>,
     /// Diagnostic explanation of what triggered the switch.
     pub reason: String,
 }
@@ -130,6 +134,8 @@ impl ProfileEngine {
         Some(ProfileSwitchEvent {
             profile_id: profile.id,
             layout_name: profile.layout_name,
+            vr_hud_mode: profile.vr_hud_mode,
+            desired_addons: profile.desired_addons,
             reason: "Manual profile selection".to_owned(),
         })
     }
@@ -199,16 +205,19 @@ impl ProfileEngine {
     /// Produces a non-blocking [`ProfileStateSnapshot`] for the UI toolbar.
     #[must_use]
     pub fn snapshot(&self) -> ProfileStateSnapshot {
-        let active_layout_name = self
+        let active_profile = self
             .profiles
             .iter()
-            .find(|p| p.id == self.active_profile_id)
+            .find(|p| p.id == self.active_profile_id);
+        let active_layout_name = active_profile
             .map(|p| p.layout_name.clone())
             .unwrap_or_else(|| self.active_profile_id.clone());
+        let vr_hud_mode = active_profile.is_some_and(|p| p.vr_hud_mode);
 
         ProfileStateSnapshot {
             active_profile_id: self.active_profile_id.clone(),
             active_layout_name,
+            vr_hud_mode,
             manual_lock: self.manual_lock,
             last_detected_app_alias: self.last_detected_app_alias.clone(),
             last_detected_obs_scene: self.last_detected_obs_scene.clone(),
@@ -270,6 +279,8 @@ impl ProfileEngine {
         Some(ProfileSwitchEvent {
             profile_id: profile.id,
             layout_name: profile.layout_name,
+            vr_hud_mode: profile.vr_hud_mode,
+            desired_addons: profile.desired_addons,
             reason,
         })
     }

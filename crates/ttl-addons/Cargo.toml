@@ -1,0 +1,28 @@
+[package]
+name = "ttl-addons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Out-of-process Addon Platform: manifest validation, ephemeral-token WS IPC, capability gate, and crash-isolated process supervisor."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ttl-protocol.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

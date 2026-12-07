@@ -59,11 +59,7 @@ impl I18n {
         self.active_locale = locale.into();
     }
 
-    /// Registers or updates a locale catalog (supports future `locale:register` addons).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "extension hook for M5 locale:register addons")
-    )]
+    /// Registers or updates a locale catalog at runtime (`locale:register` addons).
     pub fn register_locale(
         &mut self,
         locale: impl Into<String>,
@@ -154,6 +150,28 @@ mod tests {
 
         // 4: completely missing key returns raw key without panicking.
         assert_eq!(i18n.t("nonexistent.key"), "nonexistent.key");
+    }
+
+    #[test]
+    fn runtime_hot_loaded_addon_locale_overrides_and_falls_back() {
+        let mut i18n = I18n::new("en-US");
+        let mut ja = HashMap::new();
+        ja.insert("toolbar.connect".to_owned(), "接続".to_owned());
+        ja.insert("panel.core.addon_manager".to_owned(), "アドオン管理".to_owned());
+
+        // Hot-load ja-JP at runtime without restarting.
+        i18n.register_locale("ja-JP", ja);
+        assert!(i18n.available_locales().contains(&"ja-JP".to_owned()));
+
+        i18n.set_locale("ja-JP");
+        assert_eq!(i18n.t("toolbar.connect"), "接続");
+        assert_eq!(i18n.t("panel.core.addon_manager"), "アドオン管理");
+        // Missing key in partial addon catalog falls back cleanly to en-US.
+        assert_eq!(i18n.t("toolbar.save_layout"), "Save Layout");
+
+        // Sub-locale ja-Kana falls back to hot-loaded ja-JP via base language tag `ja`.
+        i18n.set_locale("ja-Kana");
+        assert_eq!(i18n.t("toolbar.connect"), "接続");
     }
 
     #[test]

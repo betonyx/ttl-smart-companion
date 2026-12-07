@@ -49,6 +49,8 @@ impl PanelId {
     pub const CORE_RULE_ENGINE: &'static str = "core.rule_engine";
     /// Core synthetic emitter and `.jsonl` session recorder/replayer panel.
     pub const CORE_SESSION_REPLAY: &'static str = "core.session_replay";
+    /// Core out-of-process Addon Manager panel.
+    pub const CORE_ADDON_MANAGER: &'static str = "core.addon_manager";
     /// Core storage diagnostics and `SystemHealth` monitor panel.
     pub const CORE_SYSTEM_HEALTH: &'static str = "core.system_health";
 

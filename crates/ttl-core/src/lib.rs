@@ -3,6 +3,7 @@
 //! `ttl-core` has zero UI dependencies and can run completely headless for
 //! integration tests, CLI replay benchmarks, and CI verification.
 
+mod addon_bridge;
 pub mod bus;
 pub mod error;
 pub mod kernel;

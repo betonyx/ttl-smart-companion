@@ -250,6 +250,44 @@ impl OsKeyringStore {
             Err(err) => Err(StorageError::Keyring(err.to_string())),
         }
     }
+
+    /// Saves a declarative `secret` setting for an addon into the OS native credential store.
+    pub fn save_addon_secret(
+        &self,
+        addon_id: &str,
+        key: &str,
+        secret: &str,
+    ) -> StorageResult<()> {
+        let account = format!("addon:{addon_id}:{key}");
+        let entry = keyring::Entry::new(&self.service, &account)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        if secret.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(err) => Err(StorageError::Keyring(err.to_string())),
+            }
+        } else {
+            entry
+                .set_password(secret)
+                .map_err(|err| StorageError::Keyring(err.to_string()))
+        }
+    }
+
+    /// Loads a declarative `secret` setting for an addon from the OS native credential store.
+    pub fn load_addon_secret(
+        &self,
+        addon_id: &str,
+        key: &str,
+    ) -> StorageResult<Option<Zeroizing<String>>> {
+        let account = format!("addon:{addon_id}:{key}");
+        let entry = keyring::Entry::new(&self.service, &account)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        match entry.get_password() {
+            Ok(val) => Ok(Some(Zeroizing::new(val))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
 }
 
 /// Private plaintext payload serialized inside the encrypted vault.
@@ -262,6 +300,8 @@ struct VaultPayload {
     tt_target_idc: String,
     #[serde(default)]
     obs_password: String,
+    #[serde(default)]
+    addon_secrets: Vec<(String, String)>,
 }
 
 /// Secondary opt-in credential backend: encrypted dual-boot vault at
@@ -311,12 +351,14 @@ impl EncryptedVault {
                 session_id: String::new(),
                 tt_target_idc: String::new(),
                 obs_password: String::new(),
+                addon_secrets: Vec::new(),
             })
         } else {
             VaultPayload {
                 session_id: String::new(),
                 tt_target_idc: String::new(),
                 obs_password: String::new(),
+                addon_secrets: Vec::new(),
             }
         };
         payload.session_id = creds.session_id.clone();
@@ -332,12 +374,14 @@ impl EncryptedVault {
                 session_id: String::new(),
                 tt_target_idc: String::new(),
                 obs_password: String::new(),
+                addon_secrets: Vec::new(),
             })
         } else {
             VaultPayload {
                 session_id: String::new(),
                 tt_target_idc: String::new(),
                 obs_password: String::new(),
+                addon_secrets: Vec::new(),
             }
         };
         payload.obs_password = password.as_str().to_owned();
@@ -362,6 +406,53 @@ impl EncryptedVault {
         } else {
             Ok(Some(ObsPassword::new(payload.obs_password.clone())))
         }
+    }
+
+    /// Saves a declarative `secret` setting for an addon into the encrypted dual-boot vault.
+    pub fn save_addon_secret(
+        &self,
+        addon_id: &str,
+        key: &str,
+        secret: &str,
+        passphrase: &str,
+    ) -> StorageResult<()> {
+        let mut payload = if self.exists() {
+            self.load_payload(passphrase).unwrap_or(VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+                addon_secrets: Vec::new(),
+            })
+        } else {
+            VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+                addon_secrets: Vec::new(),
+            }
+        };
+        let full_key = format!("addon:{addon_id}:{key}");
+        payload.addon_secrets.retain(|(k, _)| k != &full_key);
+        if !secret.is_empty() {
+            payload.addon_secrets.push((full_key, secret.to_owned()));
+        }
+        self.save_payload(&payload, passphrase)
+    }
+
+    /// Decrypts and loads a declarative `secret` setting for an addon from the encrypted vault.
+    pub fn load_addon_secret(
+        &self,
+        addon_id: &str,
+        key: &str,
+        passphrase: &str,
+    ) -> StorageResult<Option<Zeroizing<String>>> {
+        let payload = self.load_payload(passphrase)?;
+        let full_key = format!("addon:{addon_id}:{key}");
+        Ok(payload
+            .addon_secrets
+            .iter()
+            .find(|(k, _)| k == &full_key)
+            .map(|(_, v)| Zeroizing::new(v.clone())))
     }
 
     fn save_payload(&self, payload: &VaultPayload, passphrase: &str) -> StorageResult<()> {

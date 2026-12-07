@@ -30,6 +30,10 @@ use crate::layout::{
 use crate::panels_m4::{
     M4UiState, render_audio_tts_panel, render_obs_control_panel, render_rule_engine_panel,
 };
+use crate::panels_m5::{
+    M5UiAction, M5UiState, render_addon_manager_panel, render_addon_settings_panel,
+    render_vr_hud_mode,
+};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,9 @@ pub struct TtlApp {
     // M4 OBS, Audio/TTS, Rule Engine & Profile UI state
     m4: M4UiState,
     last_synced_profile_id: String,
+    // M5 VR-HUD Mode, Addon Manager & Declarative Settings UI state
+    m5: M5UiState,
+    last_synced_locale_count: usize,
 }
 
 impl TtlApp {
@@ -148,6 +155,7 @@ impl TtlApp {
         let signer_url_input = config.signer_url.clone();
         let auth_backend_draft = config.auth_backend;
         let m4 = M4UiState::from_config(&config);
+        let m5 = M5UiState::from_config(config.vr_hud_mode);
         let last_synced_profile_id = core.profile_snapshot().active_profile_id;
 
         Self {
@@ -185,6 +193,8 @@ impl TtlApp {
             mod_whitelist_id_draft: String::new(),
             m4,
             last_synced_profile_id,
+            m5,
+            last_synced_locale_count: 0,
         }
     }
 
@@ -820,6 +830,16 @@ impl TtlApp {
                         }
                     });
 
+                    // 1-Click VR-HUD Mode Toggle (SRS Section 5.2)
+                    let vr_label = self.i18n.t("toolbar.vr_hud").to_owned();
+                    if ui
+                        .toggle_value(&mut self.m5.vr_hud_mode, vr_label)
+                        .changed()
+                    {
+                        self.config.vr_hud_mode = self.m5.vr_hud_mode;
+                        self.persist_config_if_writable();
+                    }
+
                     // Settings Window Toggle (Signer URL + Authenticated Actions)
                     let settings_label = self.i18n.t("toolbar.settings").to_owned();
                     if ui.button(settings_label).clicked() {
@@ -873,7 +893,17 @@ impl eframe::App for TtlApp {
             self.crm_notes_loaded_for = Some(profile.summary.user_id.clone());
         }
 
-        // Atomic profile switch: sync active dock layout when Context-Aware Profile changes.
+        // Runtime i18n hot-loading: sync any catalogs registered by `locale:register` addons.
+        let registered_locales = self.core.registered_locales();
+        if registered_locales.len() != self.last_synced_locale_count {
+            self.last_synced_locale_count = registered_locales.len();
+            for cat in registered_locales {
+                self.i18n
+                    .register_locale(cat.locale, cat.entries.into_iter().collect());
+            }
+        }
+
+        // Atomic profile switch: sync active dock layout and VR-HUD Mode when Context-Aware Profile changes.
         let profile_snap = self.core.profile_snapshot();
         if profile_snap.active_profile_id != self.last_synced_profile_id {
             self.last_synced_profile_id = profile_snap.active_profile_id.clone();
@@ -883,12 +913,40 @@ impl eframe::App for TtlApp {
             self.dock_state = load_layout_or_default(&layout_path, fallback_preset);
             self.config.active_layout = layout_name;
             self.config.active_profile = profile_snap.active_profile_id.clone();
+            self.m5.vr_hud_mode = profile_snap.vr_hud_mode;
+            self.config.vr_hud_mode = profile_snap.vr_hud_mode;
             self.persist_config_if_writable();
             self.status_toast = Some(format!(
                 "{}: {}",
                 self.i18n.t("toolbar.profile.switched"),
                 profile_snap.active_profile_id
             ));
+        }
+
+        // Apply viewport borderless chrome & visual theme whenever VR-HUD Mode toggles.
+        if self.m5.vr_hud_mode != self.m5.applied_vr_hud_viewport {
+            self.m5.applied_vr_hud_viewport = self.m5.vr_hud_mode;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.m5.vr_hud_mode));
+            if self.m5.vr_hud_mode {
+                theme::apply_vr_hud_theme(ctx);
+            } else {
+                theme::apply_operate_theme(ctx);
+                if self.m5.vr_always_on_top {
+                    self.m5.vr_always_on_top = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::Normal,
+                    ));
+                }
+            }
+        }
+
+        if self.m5.vr_hud_mode {
+            render_vr_hud_mode(ctx, &self.core, &self.shared, &self.i18n, &mut self.m5);
+            if !self.m5.vr_hud_mode {
+                self.config.vr_hud_mode = false;
+                self.persist_config_if_writable();
+            }
+            return;
         }
 
         self.render_top_toolbar(ctx);
@@ -901,6 +959,7 @@ impl eframe::App for TtlApp {
         dock_style.separator.color_dragged = theme::ACCENT_INFO;
 
         let mut pending_actions = Vec::new();
+        let mut pending_m5_actions = Vec::new();
         let mut persist_config_requested = false;
         let mut viewer = TtlTabViewer {
             core: &self.core,
@@ -926,9 +985,11 @@ impl eframe::App for TtlApp {
             mod_cmd_response_draft: &mut self.mod_cmd_response_draft,
             mod_whitelist_id_draft: &mut self.mod_whitelist_id_draft,
             m4: &mut self.m4,
+            m5: &mut self.m5,
             persist_config_requested: &mut persist_config_requested,
             status_toast: &mut self.status_toast,
             actions: &mut pending_actions,
+            m5_actions: &mut pending_m5_actions,
         };
 
         DockArea::new(&mut self.dock_state)
@@ -940,6 +1001,27 @@ impl eframe::App for TtlApp {
         }
         if !pending_actions.is_empty() {
             self.handle_ui_actions(ctx, pending_actions);
+        }
+        for m5_act in pending_m5_actions {
+            match m5_act {
+                M5UiAction::OpenPanel(panel_id) => {
+                    self.focus_or_open_panel(panel_id);
+                }
+                M5UiAction::CopyUrl(url) => {
+                    ctx.copy_text(url);
+                    self.status_toast = Some(self.i18n.t("addons.url_copied").to_owned());
+                }
+                M5UiAction::Toast(msg) => {
+                    self.status_toast = Some(msg);
+                }
+                M5UiAction::AddonToggled { addon_id, enabled } => {
+                    self.config.enabled_addons.retain(|id| id != &addon_id);
+                    if enabled {
+                        self.config.enabled_addons.push(addon_id);
+                    }
+                    self.persist_config_if_writable();
+                }
+            }
         }
     }
 
@@ -977,9 +1059,11 @@ struct TtlTabViewer<'a> {
     mod_cmd_response_draft: &'a mut String,
     mod_whitelist_id_draft: &'a mut String,
     m4: &'a mut M4UiState,
+    m5: &'a mut M5UiState,
     persist_config_requested: &'a mut bool,
     status_toast: &'a mut Option<String>,
     actions: &'a mut Vec<UiAction>,
+    m5_actions: &'a mut Vec<M5UiAction>,
 }
 
 impl TabViewer for TtlTabViewer<'_> {
@@ -1020,22 +1104,37 @@ impl TabViewer for TtlTabViewer<'_> {
                 render_rule_engine_panel(ui, self.core, self.i18n, self.m4)
             }
             PanelId::CORE_SESSION_REPLAY => self.render_session_replay(ui),
-            PanelId::CORE_SYSTEM_HEALTH => self.render_system_health(ui),
-            _ => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(
-                        RichText::new(self.i18n.t("panel.addon.tombstone"))
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(tab.as_canonical())
-                            .monospace()
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
+            PanelId::CORE_ADDON_MANAGER => {
+                render_addon_manager_panel(ui, self.core, self.i18n, self.m5_actions)
             }
+            PanelId::CORE_SYSTEM_HEALTH => self.render_system_health(ui),
+            _ => match tab {
+                PanelId::Addon { addon_id, surface } if surface == "settings" => {
+                    render_addon_settings_panel(
+                        ui,
+                        addon_id,
+                        self.core,
+                        self.i18n,
+                        self.m5,
+                        self.m5_actions,
+                    );
+                }
+                _ => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(24.0);
+                        ui.label(
+                            RichText::new(self.i18n.t("panel.addon.tombstone"))
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(tab.as_canonical())
+                                .monospace()
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                }
+            },
         }
     }
 }

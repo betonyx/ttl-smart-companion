@@ -457,3 +457,52 @@ fn load_viewer_tag_names(conn: &Connection, user_id: &str) -> StorageResult<Vec<
     let tags = load_viewer_tags(conn, user_id)?;
     Ok(tags.into_iter().map(|t| t.tag).collect())
 }
+
+/// Upserts a namespaced JSON metadata value for `(user_id, addon_id, meta_key)` in
+/// `viewer_addon_metadata` (SRS Section 4.3 / 5.5 `crm:meta_write`).
+pub(crate) fn set_viewer_addon_meta(
+    conn: &Connection,
+    user_id: &ViewerId,
+    addon_id: &str,
+    meta_key: &str,
+    meta_value_json: &str,
+) -> StorageResult<()> {
+    let now = Utc::now().to_rfc3339();
+    // Ensure viewer row exists to satisfy foreign key constraint if called before chat.
+    conn.execute(
+        "INSERT OR IGNORE INTO viewers (
+            user_id, username, display_name, first_seen_at_utc, last_seen_at_utc
+         ) VALUES (?1, ?1, ?1, ?2, ?2)",
+        params![user_id.as_str(), now],
+    )?;
+    conn.execute(
+        "INSERT INTO viewer_addon_metadata (
+            user_id, addon_id, meta_key, meta_value_json, updated_at_utc
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id, addon_id, meta_key) DO UPDATE SET
+            meta_value_json = excluded.meta_value_json,
+            updated_at_utc = excluded.updated_at_utc",
+        params![user_id.as_str(), addon_id, meta_key, meta_value_json, now],
+    )?;
+    Ok(())
+}
+
+/// Reads a namespaced JSON metadata value for `(user_id, addon_id, meta_key)` from
+/// `viewer_addon_metadata`.
+pub(crate) fn get_viewer_addon_meta(
+    conn: &Connection,
+    user_id: &ViewerId,
+    addon_id: &str,
+    meta_key: &str,
+) -> StorageResult<Option<String>> {
+    let val = conn
+        .query_row(
+            "SELECT meta_value_json
+             FROM viewer_addon_metadata
+             WHERE user_id = ?1 AND addon_id = ?2 AND meta_key = ?3",
+            params![user_id.as_str(), addon_id, meta_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(val)
+}

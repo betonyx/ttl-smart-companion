@@ -61,3 +61,51 @@ pub fn apply_operate_theme(ctx: &egui::Context) {
 
     ctx.set_visuals(visuals);
 }
+
+/// Pure black VR-HUD canvas background (`#000000`, SRS Section 5.2).
+pub const VR_HUD_BG: Color32 = Color32::BLACK;
+/// Elevated dark borderless tile surface in VR-HUD (`#0A0A0A`).
+pub const VR_HUD_SURFACE: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
+/// High-contrast pure white text (`#FFFFFF`, 21:1 contrast on `#000000`).
+pub const VR_HUD_TEXT: Color32 = Color32::WHITE;
+/// High-contrast border stroke for VR-HUD hit targets (`#525866`).
+pub const VR_HUD_BORDER: Color32 = Color32::from_rgb(0x52, 0x58, 0x66);
+
+/// Minimum logical hit target size for VR laser-pointer / hand-raycast usability (`56x56 px`).
+pub const VR_HUD_MIN_TARGET: f32 = 56.0;
+/// Minimum spacing gap between VR-HUD controls (`12 px`).
+pub const VR_HUD_GAP: f32 = 12.0;
+/// Body typography size in VR-HUD Mode (`20 pt`).
+pub const VR_HUD_BODY_PT: f32 = 20.0;
+/// Alert banner typography size in VR-HUD Mode (`26 pt`).
+pub const VR_HUD_ALERT_PT: f32 = 26.0;
+
+/// Applies the pure-black, >=12:1 contrast VR-HUD visual theme to `egui::Context` (SRS 5.2).
+pub fn apply_vr_hud_theme(ctx: &egui::Context) {
+    let mut visuals = Visuals::dark();
+    visuals.panel_fill = VR_HUD_BG;
+    visuals.window_fill = VR_HUD_BG;
+    visuals.extreme_bg_color = VR_HUD_BG;
+    visuals.faint_bg_color = VR_HUD_SURFACE;
+
+    visuals.widgets.noninteractive.bg_fill = VR_HUD_SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.5_f32, VR_HUD_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.5_f32, VR_HUD_TEXT);
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x14, 0x16, 0x1A);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(2.0_f32, VR_HUD_BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, VR_HUD_TEXT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x1F, 0x26, 0x33);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(2.5_f32, ACCENT_INFO);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(2.0_f32, VR_HUD_TEXT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x52);
+    visuals.widgets.active.bg_stroke = Stroke::new(2.5_f32, ACCENT_GIFT);
+    visuals.widgets.active.fg_stroke = Stroke::new(2.0_f32, VR_HUD_TEXT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+    ctx.set_visuals(visuals);
+}

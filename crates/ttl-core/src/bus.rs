@@ -48,6 +48,12 @@ impl EventBus {
         self.sender.subscribe()
     }
 
+    /// Returns a cloned broadcast sender for headless subscribers (`ttl-overlay-host`, `ttl-addons`).
+    #[must_use]
+    pub fn sender(&self) -> broadcast::Sender<Arc<EventEnvelope>> {
+        self.sender.clone()
+    }
+
     /// Returns the active session ID for live/synthetic events.
     #[must_use]
     pub const fn session_id(&self) -> Uuid {

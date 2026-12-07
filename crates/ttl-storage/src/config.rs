@@ -60,6 +60,10 @@ pub struct AppConfig {
     pub active_profile: String,
     /// Configured Context-Aware Profiles.
     pub profiles: Vec<ContextProfileConfig>,
+    /// Persisted list of enabled out-of-process addon IDs (M5).
+    pub enabled_addons: Vec<String>,
+    /// Whether borderless high-contrast VR-HUD Mode is active (M5).
+    pub vr_hud_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -81,6 +85,8 @@ impl Default for AppConfig {
             tts_default_voice: "en_US-lessac-medium".to_owned(),
             active_profile: "desktop_moderation".to_owned(),
             profiles: default_context_profiles(),
+            enabled_addons: Vec::new(),
+            vr_hud_mode: false,
         }
     }
 }

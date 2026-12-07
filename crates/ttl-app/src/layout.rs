@@ -85,7 +85,14 @@ impl WorkspacePreset {
                     ],
                 );
                 let _ = surface.split_below(middle, 0.50, vec![PanelId::core("viewer_crm")]);
-                let _ = surface.split_below(far_right, 0.55, vec![PanelId::core("system_health")]);
+                let _ = surface.split_below(
+                    far_right,
+                    0.55,
+                    vec![
+                        PanelId::core("addon_manager"),
+                        PanelId::core("system_health"),
+                    ],
+                );
                 dock
             }
             Self::WorkMusic => {
@@ -110,6 +117,7 @@ impl WorkspacePreset {
                         PanelId::core("audio_tts"),
                         PanelId::core("rule_engine"),
                         PanelId::core("session_replay"),
+                        PanelId::core("addon_manager"),
                         PanelId::core("system_health"),
                     ],
                 );
@@ -135,6 +143,7 @@ impl WorkspacePreset {
                         PanelId::core("rule_engine"),
                         PanelId::core("viewer_crm"),
                         PanelId::core("session_replay"),
+                        PanelId::core("addon_manager"),
                         PanelId::core("system_health"),
                     ],
                 );
@@ -197,6 +206,10 @@ impl PanelRegistry {
                 RegisteredPanel {
                     id: PanelId::core("session_replay"),
                     title_i18n_key: "panel.core.session_replay",
+                },
+                RegisteredPanel {
+                    id: PanelId::core("addon_manager"),
+                    title_i18n_key: "panel.core.addon_manager",
                 },
                 RegisteredPanel {
                     id: PanelId::core("system_health"),

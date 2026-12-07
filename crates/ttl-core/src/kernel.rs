@@ -2,6 +2,7 @@
 //! `CancellationToken` + `JoinSet`, Stages 1–5 event pipeline, and gated
 //! authenticated outbound actions (`R.01`, `R.02`, `R.08`).
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -10,18 +11,24 @@ use chrono::Utc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
+use ttl_addons::{
+    AddonActionCall, AddonSupervisorHandle, BoundAddonSupervisor, SupervisorSideEffect,
+    SupervisorTimingConfig,
+};
 use ttl_audio::{AudioTtsEngine, AudioTtsHandle};
 use ttl_automod::AutoModEngine;
 use ttl_obs::{ObsClient, ObsClientConfig, ObsClientEvent};
+use ttl_overlay_host::{BoundOverlayHost, OverlayHostConfig, OverlayHostHandle};
 use ttl_protocol::{
-    AudioTtsSnapshot, AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, AutomationRule,
-    CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent, CrmAutoTagConfig,
-    CustomCommandConfig, EventEnvelope, EventSource, HealthSeverity, HealthSubsystem,
-    ModerationActionEvent, ModerationActionKind, ModerationActorType, ModerationAuditEntry,
-    ModerationStatus, ObsCommand, ObsConnectionState, ObsStateSnapshot, OutboundAction,
-    ProfileStateSnapshot, RuleAction, RuleExecutionRecord, RulesFile, StorageMode,
-    SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
+    AddonStatusSnapshot, AudioTtsSnapshot, AuthBackend, AuthSessionMode, AutoModConfig,
+    AutoModMode, AutomationRule, CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent,
+    CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OVERLAY_PORT, EventEnvelope, EventSource,
+    HealthSeverity, HealthSubsystem, ModerationActionEvent, ModerationActionKind,
+    ModerationActorType, ModerationAuditEntry, ModerationStatus, ObsCommand, ObsConnectionState,
+    ObsStateSnapshot, OutboundAction, OverlayHealthResponse, OverlaySessionSource,
+    ProfileStateSnapshot, RegisteredLocaleCatalog, RuleAction, RuleExecutionRecord, RulesFile,
+    StorageMode, SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
 };
 use ttl_storage::{
     AppConfig, DataPaths, ObsPassword, OsBindings, OsKeyringStore, StorageDiagnostics,
@@ -34,6 +41,9 @@ use ttl_tiktok::{
 };
 use zeroize::Zeroizing;
 
+use crate::addon_bridge::{
+    AddonActionRouterContext, handle_addon_action_call, upsert_registered_locale,
+};
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
 use crate::pipeline::{
@@ -113,6 +123,9 @@ pub struct CoreHandle {
     rules_cache: Arc<RwLock<Vec<AutomationRule>>>,
     rule_executions_cache: Arc<RwLock<Vec<RuleExecutionRecord>>>,
     profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
+    overlay_host: Arc<RwLock<Option<OverlayHostHandle>>>,
+    addons_handle: Arc<RwLock<Option<AddonSupervisorHandle>>>,
+    registered_locales: Arc<RwLock<Vec<RegisteredLocaleCatalog>>>,
     cancel: CancellationToken,
 }
 
@@ -228,6 +241,45 @@ impl CoreHandle {
     #[must_use]
     pub fn profile_snapshot(&self) -> ProfileStateSnapshot {
         self.profile_snapshot
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest External Overlay Host `/health` snapshot without blocking.
+    #[must_use]
+    pub fn overlay_health(&self) -> OverlayHealthResponse {
+        if let Ok(guard) = self.overlay_host.read()
+            && let Some(host) = guard.as_ref()
+        {
+            return host.health_snapshot();
+        }
+        OverlayHealthResponse {
+            status: "starting".to_owned(),
+            port: DEFAULT_OVERLAY_PORT,
+            session_source: OverlaySessionSource::Idle,
+            core_overlay_url: format!(
+                "http://127.0.0.1:{DEFAULT_OVERLAY_PORT}/overlays/core/index.html"
+            ),
+            overlays: Vec::new(),
+        }
+    }
+
+    /// Returns a non-blocking snapshot of all discovered out-of-process addons.
+    #[must_use]
+    pub fn addon_snapshots(&self) -> Vec<AddonStatusSnapshot> {
+        if let Ok(guard) = self.addons_handle.read()
+            && let Some(sup) = guard.as_ref()
+        {
+            return sup.snapshots();
+        }
+        Vec::new()
+    }
+
+    /// Returns all runtime translation catalogs registered by `locale:register` addons.
+    #[must_use]
+    pub fn registered_locales(&self) -> Vec<RegisteredLocaleCatalog> {
+        self.registered_locales
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
@@ -378,6 +430,9 @@ impl CoreKernel {
             os_bindings.app_aliases.clone(),
         );
         let profile_snapshot = Arc::new(RwLock::new(profile_engine_init.snapshot()));
+        let overlay_host = Arc::new(RwLock::new(None));
+        let addons_handle = Arc::new(RwLock::new(None));
+        let registered_locales = Arc::new(RwLock::new(Vec::new()));
 
         // Start dedicated CPU worker thread for cross-platform audio routing & offline Piper TTS.
         let health_bus = bus.clone();
@@ -414,6 +469,9 @@ impl CoreKernel {
             rules_cache: Arc::clone(&rules_cache),
             rule_executions_cache: Arc::clone(&rule_executions_cache),
             profile_snapshot: Arc::clone(&profile_snapshot),
+            overlay_host: Arc::clone(&overlay_host),
+            addons_handle: Arc::clone(&addons_handle),
+            registered_locales: Arc::clone(&registered_locales),
             cancel: cancel.clone(),
         };
 
@@ -439,6 +497,11 @@ impl CoreKernel {
             initial_profile_id: config.active_profile.clone(),
             initial_profiles,
             profile_snapshot,
+            overlay_port: config.overlay_port,
+            overlay_host,
+            initial_enabled_addons: config.enabled_addons.clone(),
+            addons_handle,
+            registered_locales,
             cancel,
         };
         tasks.spawn(async move {
@@ -510,6 +573,11 @@ struct RouterContext {
     initial_profile_id: String,
     initial_profiles: Vec<ttl_protocol::ContextProfileConfig>,
     profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
+    overlay_port: u16,
+    overlay_host: Arc<RwLock<Option<OverlayHostHandle>>>,
+    initial_enabled_addons: Vec<String>,
+    addons_handle: Arc<RwLock<Option<AddonSupervisorHandle>>>,
+    registered_locales: Arc<RwLock<Vec<RegisteredLocaleCatalog>>>,
     cancel: CancellationToken,
 }
 
@@ -539,10 +607,93 @@ async fn run_command_router(
     let (obs_event_tx, mut obs_event_rx) = mpsc::channel::<ObsClientEvent>(OBS_EVENT_CHANNEL_CAPACITY);
     let (proc_tx, mut proc_rx) = mpsc::channel::<Vec<String>>(4);
     let (state_tx, mut state_rx) = watch::channel(ConnectionState::Disconnected);
+    let (addon_action_tx, mut addon_action_rx) = mpsc::channel::<AddonActionCall>(64);
+    let (side_effect_tx, mut side_effect_rx) = mpsc::channel::<SupervisorSideEffect>(64);
     let mut active_room_handle = "@creator".to_owned();
     let mut active_room_id: Option<String> = None;
     let mut last_crm_query = ViewerQuery::default();
     let session_started_at = Utc::now();
+
+    // Start External Overlay Host (loopback-only axum HTTP + WS server, SRS 5.4).
+    let overlay_handle: Option<OverlayHostHandle> = match BoundOverlayHost::bind(
+        OverlayHostConfig {
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: ctx.overlay_port,
+        },
+        ctx.bus.sender(),
+        ctx.cancel.child_token(),
+    )
+    .await
+    {
+        Ok(bound) => {
+            let h = bound.handle();
+            child_tasks.spawn(async move {
+                bound.serve().await;
+            });
+            Some(h)
+        }
+        Err(first_err) => {
+            warn!(
+                port = ctx.overlay_port,
+                error = %first_err,
+                "Configured overlay port unavailable; falling back to ephemeral loopback port"
+            );
+            match BoundOverlayHost::bind(
+                OverlayHostConfig {
+                    bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 0,
+                },
+                ctx.bus.sender(),
+                ctx.cancel.child_token(),
+            )
+            .await
+            {
+                Ok(bound) => {
+                    let h = bound.handle();
+                    child_tasks.spawn(async move {
+                        bound.serve().await;
+                    });
+                    Some(h)
+                }
+                Err(err) => {
+                    error!(error = %err, "Failed starting External Overlay Host");
+                    None
+                }
+            }
+        }
+    };
+    if let Ok(mut guard) = ctx.overlay_host.write() {
+        *guard = overlay_handle.clone();
+    }
+
+    // Start Out-of-Process Addon Supervisor & local WS IPC server (SRS 5.5).
+    let addons_handle: Option<AddonSupervisorHandle> = match BoundAddonSupervisor::bind(
+        ctx.paths.addons_dir(),
+        ctx.bus.session_id(),
+        ctx.initial_enabled_addons.clone(),
+        ctx.bus.sender(),
+        addon_action_tx,
+        side_effect_tx,
+        SupervisorTimingConfig::default(),
+        ctx.cancel.child_token(),
+    )
+    .await
+    {
+        Ok(bound) => {
+            let h = bound.handle();
+            child_tasks.spawn(async move {
+                bound.run().await;
+            });
+            Some(h)
+        }
+        Err(err) => {
+            error!(error = %err, "Failed starting Addon Supervisor");
+            None
+        }
+    };
+    if let Ok(mut guard) = ctx.addons_handle.write() {
+        *guard = addons_handle.clone();
+    }
 
     // 1 Hz cross-platform OS process detector running on blocking pool (zero blocking on Tokio workers).
     let proc_cancel = ctx.cancel.child_token();
@@ -590,6 +741,9 @@ async fn run_command_router(
                 sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
                 if let Some(ev) = switched {
                     emit_profile_switch(&ctx.bus, &ev);
+                    if let Some(sup) = &addons_handle {
+                        sup.sync_profile_addons(ev.desired_addons);
+                    }
                 }
             }
             Some(obs_ev) = obs_event_rx.recv() => {
@@ -599,6 +753,9 @@ async fn run_command_router(
                         sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
                         if let Some(ev) = switched {
                             emit_profile_switch(&ctx.bus, &ev);
+                            if let Some(sup) = &addons_handle {
+                                sup.sync_profile_addons(ev.desired_addons);
+                            }
                         }
                     }
                     ObsClientEvent::Health(health) => {
@@ -607,12 +764,88 @@ async fn run_command_router(
                     ObsClientEvent::TelemetryUpdated(_) | ObsClientEvent::StateChanged(_) => {}
                 }
             }
+            Some(call) = addon_action_rx.recv() => {
+                let action_ctx = AddonActionRouterContext {
+                    storage: &ctx.storage,
+                    audio: &ctx.audio,
+                    obs_cmd_tx: active_obs_cmd_tx.as_ref(),
+                    dispatcher: active_dispatcher.as_ref(),
+                    active_room_id: active_room_id.as_deref(),
+                    overlay_host: overlay_handle.as_ref(),
+                    addons_root: &ctx.paths.addons_dir(),
+                    registered_locales: &ctx.registered_locales,
+                    bus: &ctx.bus,
+                };
+                handle_addon_action_call(&action_ctx, call).await;
+                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+            }
+            Some(side_effect) = side_effect_rx.recv() => {
+                match side_effect {
+                    SupervisorSideEffect::RegisterOverlays {
+                        addon_id,
+                        overlays_dir,
+                        entries,
+                    } => {
+                        if let Some(host) = &overlay_handle {
+                            match host.register_addon_overlays(&addon_id, overlays_dir, entries) {
+                                Ok(urls) => {
+                                    if let Some(sup) = &addons_handle {
+                                        sup.set_overlay_urls(addon_id, urls);
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(addon_id = %addon_id, error = %err, "Failed registering addon overlay");
+                                }
+                            }
+                        }
+                    }
+                    SupervisorSideEffect::UnregisterOverlays { addon_id } => {
+                        if let Some(host) = &overlay_handle {
+                            host.unregister_addon_overlays(&addon_id);
+                        }
+                    }
+                    SupervisorSideEffect::RegisterLocale(catalog) => {
+                        let addon_id = catalog.addon_id.clone();
+                        let locale = catalog.locale.clone();
+                        upsert_registered_locale(&ctx.registered_locales, catalog);
+                        ctx.bus.emit(
+                            EventSource::Synthetic,
+                            CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                subsystem: HealthSubsystem::AddonSupervisor,
+                                severity: HealthSeverity::Info,
+                                code: "LOCALE_REGISTERED".to_owned(),
+                                message: format!("Addon '{addon_id}' registered locale '{locale}'"),
+                            })),
+                        );
+                    }
+                    SupervisorSideEffect::Health(health) => {
+                        ctx.bus.emit(
+                            EventSource::Synthetic,
+                            CoreEvent::SystemHealth(Box::new(health)),
+                        );
+                    }
+                }
+            }
             Ok(()) = state_rx.changed() => {
                 let latest = state_rx.borrow().clone();
                 if let ConnectionState::Connected { ref room_id, .. } = latest {
                     active_room_id = room_id.clone();
+                    if let Some(host) = &overlay_handle {
+                        host.set_session_source(OverlaySessionSource::Live);
+                    }
                 } else if matches!(latest, ConnectionState::Disconnected) {
                     active_room_id = None;
+                    if let Some(host) = &overlay_handle {
+                        let is_replaying = ctx
+                            .status
+                            .read()
+                            .is_ok_and(|g| g.replaying_path.is_some());
+                        host.set_session_source(if is_replaying {
+                            OverlaySessionSource::Replay
+                        } else {
+                            OverlaySessionSource::Idle
+                        });
+                    }
                 }
                 if let Ok(mut guard) = ctx.status.write() {
                     guard.connection_state = latest;
@@ -735,6 +968,7 @@ async fn run_command_router(
                     actions,
                     active_obs_cmd_tx.as_ref(),
                     &ctx.audio,
+                    addons_handle.as_ref(),
                     &ctx.bus,
                     &ctx.cancel,
                 )
@@ -896,6 +1130,7 @@ async fn run_command_router(
                                 actions,
                                 active_obs_cmd_tx.as_ref(),
                                 &ctx.audio,
+                                addons_handle.as_ref(),
                                 &ctx.bus,
                                 &ctx.cancel,
                             )
@@ -988,9 +1223,13 @@ async fn run_command_router(
                         if let Ok(mut guard) = ctx.status.write() {
                             guard.replaying_path = Some(path.clone());
                         }
+                        if let Some(host) = &overlay_handle {
+                            host.set_session_source(OverlaySessionSource::Replay);
+                        }
 
                         let bus_clone = ctx.bus.clone();
                         let status_clone = Arc::clone(&ctx.status);
+                        let overlay_clone = overlay_handle.clone();
                         child_tasks.spawn(async move {
                             match SessionReplayer::replay_file(&path, speed_multiplier, &bus_clone, replay_cancel).await {
                                 Ok(summary) => {
@@ -1020,6 +1259,16 @@ async fn run_command_router(
                             if let Ok(mut guard) = status_clone.write() {
                                 guard.replaying_path = None;
                             }
+                            if let Some(host) = &overlay_clone {
+                                let is_live = status_clone.read().is_ok_and(|g| {
+                                    matches!(g.connection_state, ConnectionState::Connected { .. })
+                                });
+                                host.set_session_source(if is_live {
+                                    OverlaySessionSource::Live
+                                } else {
+                                    OverlaySessionSource::Idle
+                                });
+                            }
                         });
                     }
                     CoreCommand::StopReplay => {
@@ -1028,6 +1277,16 @@ async fn run_command_router(
                         }
                         if let Ok(mut guard) = ctx.status.write() {
                             guard.replaying_path = None;
+                        }
+                        if let Some(host) = &overlay_handle {
+                            let is_live = ctx.status.read().is_ok_and(|g| {
+                                matches!(g.connection_state, ConnectionState::Connected { .. })
+                            });
+                            host.set_session_source(if is_live {
+                                OverlaySessionSource::Live
+                            } else {
+                                OverlaySessionSource::Idle
+                            });
                         }
                     }
                     CoreCommand::UndoModerationAction { audit_id } => {
@@ -1318,6 +1577,7 @@ async fn run_command_router(
                             actions,
                             active_obs_cmd_tx.as_ref(),
                             &ctx.audio,
+                            addons_handle.as_ref(),
                             &ctx.bus,
                             &ctx.cancel,
                         )
@@ -1327,6 +1587,9 @@ async fn run_command_router(
                         if let Some(ev) = profile_engine.set_active_profile_manual(&profile_id) {
                             sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
                             emit_profile_switch(&ctx.bus, &ev);
+                            if let Some(sup) = &addons_handle {
+                                sup.sync_profile_addons(ev.desired_addons);
+                            }
                         }
                     }
                     CoreCommand::SetProfileManualLock { locked } => {
@@ -1336,6 +1599,31 @@ async fn run_command_router(
                     CoreCommand::UpdateContextProfiles { profiles } => {
                         profile_engine.update_profiles(profiles);
                         sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                    }
+                    CoreCommand::EnableAddon { addon_id } => {
+                        if let Some(sup) = &addons_handle {
+                            sup.enable_addon(addon_id);
+                        }
+                    }
+                    CoreCommand::DisableAddon { addon_id } => {
+                        if let Some(sup) = &addons_handle {
+                            sup.disable_addon(addon_id);
+                        }
+                    }
+                    CoreCommand::RestartAddon { addon_id } => {
+                        if let Some(sup) = &addons_handle {
+                            sup.restart_addon(addon_id);
+                        }
+                    }
+                    CoreCommand::RefreshAddons => {
+                        if let Some(sup) = &addons_handle {
+                            sup.refresh_addons();
+                        }
+                    }
+                    CoreCommand::UpdateAddonSettings { addon_id, settings } => {
+                        if let Some(sup) = &addons_handle {
+                            sup.update_settings(addon_id, settings);
+                        }
                     }
                     CoreCommand::Shutdown => {
                         ctx.cancel.cancel();
@@ -1417,6 +1705,7 @@ async fn dispatch_rule_actions(
     actions: Vec<DispatchedRuleAction>,
     obs_cmd_tx: Option<&mpsc::Sender<ObsCommand>>,
     audio: &AudioTtsHandle,
+    addons: Option<&AddonSupervisorHandle>,
     bus: &EventBus,
     cancel: &CancellationToken,
 ) {
@@ -1487,26 +1776,33 @@ async fn dispatch_rule_actions(
                 action,
                 params,
             } => {
-                // Clean M5 extension hook: out-of-process addon IPC arrives in Milestone 5.
-                debug!(
-                    rule_id = %item.rule_id,
-                    addon_id = %addon_id,
-                    action = %action,
-                    params = %params,
-                    "M5 addon_dispatch hook invoked (stubbed in M4)"
-                );
-                bus.emit(
-                    EventSource::Synthetic,
-                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                        subsystem: HealthSubsystem::RuleEngine,
-                        severity: HealthSeverity::Info,
-                        code: "ADDON_DISPATCH_STUB".to_owned(),
-                        message: format!(
-                            "Rule '{}' queued addon_dispatch '{addon_id}.{action}' (M5 hook).",
-                            item.rule_id
-                        ),
-                    })),
-                );
+                if let Some(sup) = addons {
+                    sup.dispatch_rule_action(
+                        addon_id.clone(),
+                        item.rule_id.clone(),
+                        action.clone(),
+                        params,
+                    );
+                    bus.emit(
+                        EventSource::Synthetic,
+                        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                            subsystem: HealthSubsystem::RuleEngine,
+                            severity: HealthSeverity::Info,
+                            code: "ADDON_DISPATCH_SENT".to_owned(),
+                            message: format!(
+                                "Rule '{}' dispatched '{addon_id}.{action}' over IPC.",
+                                item.rule_id
+                            ),
+                        })),
+                    );
+                } else {
+                    warn!(
+                        rule_id = %item.rule_id,
+                        addon_id = %addon_id,
+                        action = %action,
+                        "Addon Supervisor unavailable for rule addon_dispatch"
+                    );
+                }
             }
         }
     }

@@ -156,6 +156,19 @@ enum StorageRequest {
     ListWhitelistedMods {
         reply: oneshot::Sender<StorageResult<Vec<ViewerSummary>>>,
     },
+    SetViewerAddonMeta {
+        user_id: ViewerId,
+        addon_id: String,
+        meta_key: String,
+        meta_value_json: String,
+        reply: oneshot::Sender<StorageResult<()>>,
+    },
+    GetViewerAddonMeta {
+        user_id: ViewerId,
+        addon_id: String,
+        meta_key: String,
+        reply: oneshot::Sender<StorageResult<Option<String>>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -512,6 +525,48 @@ impl StorageHandle {
         rx.await.map_err(|_| StorageError::ActorClosed)?
     }
 
+    /// Upserts a namespaced JSON metadata value in `viewer_addon_metadata`.
+    pub async fn set_viewer_addon_meta(
+        &self,
+        user_id: ViewerId,
+        addon_id: String,
+        meta_key: String,
+        meta_value_json: String,
+    ) -> StorageResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::SetViewerAddonMeta {
+                user_id,
+                addon_id,
+                meta_key,
+                meta_value_json,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Reads a namespaced JSON metadata value from `viewer_addon_metadata`.
+    pub async fn get_viewer_addon_meta(
+        &self,
+        user_id: ViewerId,
+        addon_id: String,
+        meta_key: String,
+    ) -> StorageResult<Option<String>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::GetViewerAddonMeta {
+                user_id,
+                addon_id,
+                meta_key,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
     /// Gracefully shuts down the dedicated SQLite actor thread and closes the connection.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
@@ -701,6 +756,40 @@ fn run_actor_loop(
                 let res = match &conn_opt {
                     Some(conn) => moderation::list_whitelisted_mods(conn),
                     None => Ok(Vec::new()),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::SetViewerAddonMeta {
+                user_id,
+                addon_id,
+                meta_key,
+                meta_value_json,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    crm::set_viewer_addon_meta(
+                        conn,
+                        &user_id,
+                        &addon_id,
+                        &meta_key,
+                        &meta_value_json,
+                    )
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::GetViewerAddonMeta {
+                user_id,
+                addon_id,
+                meta_key,
+                reply,
+            } => {
+                let res = match &conn_opt {
+                    Some(conn) => crm::get_viewer_addon_meta(conn, &user_id, &addon_id, &meta_key),
+                    None => Ok(None),
                 };
                 let _ = reply.send(res);
             }

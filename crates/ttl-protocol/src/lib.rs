@@ -4,6 +4,7 @@
 //! dependencies so every headless backend crate and the UI shell share a single
 //! canonical protocol surface.
 
+pub mod addons;
 pub mod audio;
 pub mod automation;
 pub mod commands;
@@ -13,6 +14,14 @@ pub mod moderation;
 pub mod obs;
 pub mod panel;
 pub mod replay;
+
+pub use addons::{
+    ADDON_MANIFEST_SCHEMA_VERSION, AddonCapability, AddonEntryCommand, AddonLocaleSpec,
+    AddonManifest, AddonOverlaySpec, AddonSettingField, AddonSettingType, AddonState,
+    AddonStatusSnapshot, AddonToCoreMessage, CoreToAddonMessage, DEFAULT_OVERLAY_PORT,
+    IPC_PROTOCOL_VERSION, IpcErrorPayload, OverlayHealthResponse, OverlayRegistryEntry,
+    OverlaySessionSource, RegisteredLocaleCatalog,
+};
 
 pub use audio::{
     AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET,

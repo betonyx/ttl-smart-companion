@@ -225,6 +225,30 @@ pub enum CoreCommand {
         /// Replacement profile list.
         profiles: Vec<ContextProfileConfig>,
     },
+    /// Enable and start an out-of-process addon by ID.
+    EnableAddon {
+        /// Addon identifier from `manifest.json`.
+        addon_id: String,
+    },
+    /// Disable and stop a running out-of-process addon by ID.
+    DisableAddon {
+        /// Addon identifier from `manifest.json`.
+        addon_id: String,
+    },
+    /// Manually restart an addon (also resets `Faulted` crash state).
+    RestartAddon {
+        /// Addon identifier from `manifest.json`.
+        addon_id: String,
+    },
+    /// Rescan `./data/addons/` for newly installed or updated addon manifests.
+    RefreshAddons,
+    /// Persist non-secret declarative settings for an addon and push `settings_updated` over IPC.
+    UpdateAddonSettings {
+        /// Addon identifier.
+        addon_id: String,
+        /// Updated JSON settings object.
+        settings: serde_json::Value,
+    },
     /// Request cooperative shutdown of the core microkernel.
     Shutdown,
 }

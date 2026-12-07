@@ -225,7 +225,8 @@ pub struct RuleExecutionRecord {
     pub detail: String,
 }
 
-/// Declarative Context-Aware Profile binding dock layouts, active rules, OS app aliases, and OBS scenes.
+/// Declarative Context-Aware Profile binding dock layouts, VR-HUD Mode, active rules,
+/// desired addons, OS app aliases, and OBS scenes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextProfileConfig {
     /// Stable profile identifier (e.g. `desktop_moderation`, `work_music`, `vrchat_creator`).
@@ -234,6 +235,12 @@ pub struct ContextProfileConfig {
     pub name: String,
     /// Portable dock layout name under `./data/layouts/<layout_name>.json`.
     pub layout_name: String,
+    /// Whether switching to this profile activates borderless high-contrast VR-HUD Mode.
+    #[serde(default)]
+    pub vr_hud_mode: bool,
+    /// Addon IDs that should be running while this profile is active.
+    #[serde(default)]
+    pub desired_addons: Vec<String>,
     /// Logical OS app aliases (resolved via `os_bindings.<os>.toml`) that activate this profile.
     #[serde(default)]
     pub app_aliases: Vec<String>,
@@ -250,6 +257,8 @@ pub fn default_context_profiles() -> Vec<ContextProfileConfig> {
             id: "desktop_moderation".to_owned(),
             name: "Desktop Moderation".to_owned(),
             layout_name: "desktop_moderation".to_owned(),
+            vr_hud_mode: false,
+            desired_addons: Vec::new(),
             app_aliases: vec!["competitive_game".to_owned()],
             obs_scenes: vec!["Main".to_owned(), "Gaming".to_owned()],
         },
@@ -257,6 +266,8 @@ pub fn default_context_profiles() -> Vec<ContextProfileConfig> {
             id: "work_music".to_owned(),
             name: "Work & Music".to_owned(),
             layout_name: "work_music".to_owned(),
+            vr_hud_mode: false,
+            desired_addons: Vec::new(),
             app_aliases: vec!["work_cad".to_owned()],
             obs_scenes: vec!["Work".to_owned(), "CoWorking".to_owned()],
         },
@@ -264,6 +275,8 @@ pub fn default_context_profiles() -> Vec<ContextProfileConfig> {
             id: "vrchat_creator".to_owned(),
             name: "VRChat Creator".to_owned(),
             layout_name: "vrchat_creator".to_owned(),
+            vr_hud_mode: true,
+            desired_addons: vec!["vrchat-osc".to_owned()],
             app_aliases: vec!["vrchat".to_owned()],
             obs_scenes: vec!["VR_Main".to_owned(), "VRChat".to_owned()],
         },
@@ -278,6 +291,8 @@ pub struct ProfileStateSnapshot {
     pub active_profile_id: String,
     /// Currently active portable dock layout name for the profile.
     pub active_layout_name: String,
+    /// Whether the active profile requests VR-HUD Mode.
+    pub vr_hud_mode: bool,
     /// When `true`, automatic OS app and OBS scene switching is paused.
     pub manual_lock: bool,
     /// Most recently matched logical OS app alias, if any.
@@ -295,6 +310,7 @@ impl Default for ProfileStateSnapshot {
         Self {
             active_profile_id: "desktop_moderation".to_owned(),
             active_layout_name: "desktop_moderation".to_owned(),
+            vr_hud_mode: false,
             manual_lock: false,
             last_detected_app_alias: None,
             last_detected_obs_scene: None,

@@ -498,6 +498,10 @@ pub enum HealthSubsystem {
     RuleEngine,
     /// Context-aware profile engine.
     ProfileEngine,
+    /// External Overlay Host loopback HTTP/WS server.
+    OverlayHost,
+    /// Out-of-process Addon Supervisor and IPC server.
+    AddonSupervisor,
 }
 
 /// Severity level of a [`SystemHealthEvent`].
