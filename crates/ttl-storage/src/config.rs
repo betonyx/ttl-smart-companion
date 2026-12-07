@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use ttl_protocol::CrmAutoTagConfig;
 
 use crate::error::{StorageError, StorageResult};
+
+/// Default community signer endpoint URL for TikTok Live WebSocket URL signing.
+pub const DEFAULT_SIGNER_URL: &str = "https://tiktok.eulerstream.com/webcast/fetch";
 
 /// Portable application configuration stored at `./data/config.toml`.
 ///
@@ -23,14 +27,23 @@ pub struct AppConfig {
     pub active_layout: String,
     /// Loopback port reserved for the External Overlay Host (M5).
     pub overlay_port: u16,
+    /// Configurable HTTP signer endpoint URL (e.g. EulerStream or self-hosted signer).
+    pub signer_url: String,
+    /// Last entered TikTok Live room `@handle`.
+    pub last_room_handle: String,
+    /// Thresholds for automatic Viewer CRM tags (`Regular`, `VIP`).
+    pub crm_auto_tags: CrmAutoTagConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             locale: "en-US".to_owned(),
-            active_layout: "default".to_owned(),
+            active_layout: "desktop_moderation".to_owned(),
             overlay_port: 17845,
+            signer_url: DEFAULT_SIGNER_URL.to_owned(),
+            last_room_handle: "@creator".to_owned(),
+            crm_auto_tags: CrmAutoTagConfig::default(),
         }
     }
 }
@@ -161,6 +174,7 @@ mod tests {
             locale: "es-MX".to_owned(),
             active_layout: "desktop_moderation".to_owned(),
             overlay_port: 18000,
+            ..AppConfig::default()
         };
 
         write_toml_atomic(&config_path, &cfg).unwrap();

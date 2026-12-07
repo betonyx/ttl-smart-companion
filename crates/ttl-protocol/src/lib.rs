@@ -5,11 +5,16 @@
 //! canonical protocol surface.
 
 pub mod commands;
+pub mod crm;
 pub mod events;
 pub mod panel;
 pub mod replay;
 
 pub use commands::{CoreCommand, SyntheticEventKind};
+pub use crm::{
+    ConnectionState, CrmAutoTagConfig, TagSource, ViewerProfile, ViewerQuery, ViewerSessionHistory,
+    ViewerSortBy, ViewerSummary, ViewerTag,
+};
 pub use events::{
     AutoModDisposition, BattleStatus, BattleUpdateEvent, ChatEvent, CoreEvent, EventEnvelope,
     EventSource, FollowEvent, GiftEvent, GoalType, GoalUpdateEvent, HealthSeverity,

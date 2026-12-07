@@ -1,8 +1,9 @@
 //! Built-in Synthetic Event Emitter for offline verification and replay testing.
 
 use ttl_protocol::{
-    AutoModDisposition, ChatEvent, CoreEvent, FollowEvent, GiftEvent, HealthSeverity,
-    HealthSubsystem, SyntheticEventKind, SystemHealthEvent, ViewerCountEvent, ViewerId,
+    AutoModDisposition, BattleStatus, BattleUpdateEvent, ChatEvent, CoreEvent, FollowEvent,
+    GiftEvent, GoalType, GoalUpdateEvent, HealthSeverity, HealthSubsystem, PollOption, PollStatus,
+    PollUpdateEvent, SyntheticEventKind, SystemHealthEvent, ViewerCountEvent, ViewerId,
     ViewerSnapshot,
 };
 
@@ -26,12 +27,18 @@ impl SyntheticEmitter {
             SyntheticEventKind::Gift => vec![self.next_gift()],
             SyntheticEventKind::Follow => vec![self.next_follow()],
             SyntheticEventKind::ViewerCount => vec![self.next_viewer_count()],
+            SyntheticEventKind::Poll => vec![self.next_poll()],
+            SyntheticEventKind::Goal => vec![self.next_goal()],
+            SyntheticEventKind::Battle => vec![self.next_battle()],
             SyntheticEventKind::SystemHealth => vec![self.next_system_health()],
             SyntheticEventKind::Burst => vec![
                 self.next_viewer_count(),
                 self.next_chat(),
                 self.next_follow(),
                 self.next_gift(),
+                self.next_poll(),
+                self.next_goal(),
+                self.next_battle(),
                 self.next_chat(),
             ],
         }
@@ -43,7 +50,7 @@ impl SyntheticEmitter {
         let sample_messages = [
             "Loving the Linux setup today! Smooth FPS.",
             "¡Saludos desde Guadalajara! ¿Qué modelo estás armando?",
-            "Can we check the replay speed at 5x?",
+            "@creator Can we check the replay speed at 5x?",
             "VR-HUD mode is going to be so clean for VRChat streams.",
             "Zero browser RAM overhead feels unreal.",
         ];
@@ -51,9 +58,16 @@ impl SyntheticEmitter {
         let viewer = sample_viewer(idx);
         let crm_tags = viewer.tags.clone();
         let badges = if viewer.is_tiktok_mod {
-            vec!["Moderator".to_owned()]
+            vec!["Moderator".to_owned(), "Subscriber".to_owned()]
+        } else if viewer.total_coins_gifted >= 500 {
+            vec!["Top Gifter".to_owned(), "Subscriber".to_owned()]
         } else {
-            vec!["Top Gifter".to_owned()]
+            vec!["Viewer".to_owned()]
+        };
+        let mentioned_user_ids = if text.contains("@creator") {
+            vec![ViewerId::new("1000001")]
+        } else {
+            Vec::new()
         };
 
         CoreEvent::Chat(Box::new(ChatEvent {
@@ -62,7 +76,7 @@ impl SyntheticEmitter {
             text,
             reply_to_user_id: None,
             reply_to_message_id: None,
-            mentioned_user_ids: Vec::new(),
+            mentioned_user_ids,
             badges,
             crm_tags,
             automod_disposition: AutoModDisposition::Passed,
@@ -108,6 +122,71 @@ impl SyntheticEmitter {
         }))
     }
 
+    fn next_poll(&mut self) -> CoreEvent {
+        self.counter += 1;
+        let boost = self.counter * 3;
+        CoreEvent::PollUpdate(Box::new(PollUpdateEvent {
+            poll_id: "synth-poll-1".to_owned(),
+            question: "Next segment on stream?".to_owned(),
+            status: PollStatus::Active,
+            options: vec![
+                PollOption {
+                    id: "1".to_owned(),
+                    label: "VRChat World Hop".to_owned(),
+                    votes: 34 + boost,
+                },
+                PollOption {
+                    id: "2".to_owned(),
+                    label: "Blender 3D Sculpt".to_owned(),
+                    votes: 21 + (boost / 2),
+                },
+                PollOption {
+                    id: "3".to_owned(),
+                    label: "Music & Q&A".to_owned(),
+                    votes: 14 + (boost / 3),
+                },
+            ],
+        }))
+    }
+
+    fn next_goal(&mut self) -> CoreEvent {
+        self.counter += 1;
+        let current = (45 + self.counter * 10).min(100);
+        CoreEvent::GoalUpdate(Box::new(GoalUpdateEvent {
+            goal_id: "synth-goal-1".to_owned(),
+            goal_type: if self.counter.is_multiple_of(2) {
+                GoalType::Like
+            } else {
+                GoalType::Gift
+            },
+            description: if self.counter.is_multiple_of(2) {
+                "10k Room Likes Goal".to_owned()
+            } else {
+                "100 Roses Community Goal".to_owned()
+            },
+            current_value: current,
+            target_value: 100,
+            completed: current >= 100,
+        }))
+    }
+
+    fn next_battle(&mut self) -> CoreEvent {
+        self.counter += 1;
+        let remaining = 180_u32.saturating_sub((self.counter as u32) * 12);
+        CoreEvent::BattleUpdate(Box::new(BattleUpdateEvent {
+            battle_id: "synth-battle-1".to_owned(),
+            status: if remaining == 0 {
+                BattleStatus::Ended
+            } else {
+                BattleStatus::ScoreTick
+            },
+            remaining_sec: remaining,
+            host_score: 1450 + self.counter * 180,
+            opponent_name: "NeonCreator".to_owned(),
+            opponent_score: 1200 + self.counter * 140,
+        }))
+    }
+
     fn next_system_health(&mut self) -> CoreEvent {
         self.counter += 1;
         CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
@@ -121,10 +200,42 @@ impl SyntheticEmitter {
 
 fn sample_viewer(seed: u64) -> ViewerSnapshot {
     let roster = [
-        ("7001001", "valeria_vr", "Valeria VR", true, 1250_u64, 48_u64, &["VIP", "Regular"][..]),
-        ("7001002", "diego_linux", "Diego Linux", false, 320_u64, 19_u64, &["Regular"][..]),
-        ("7001003", "mika_dev", "Mika", false, 2400_u64, 83_u64, &["VIP"][..]),
-        ("7001004", "carlos_live", "Carlos Live", false, 45_u64, 6_u64, &[][..]),
+        (
+            "7001001",
+            "valeria_vr",
+            "Valeria VR",
+            true,
+            1250_u64,
+            48_u64,
+            &["VIP", "Regular"][..],
+        ),
+        (
+            "7001002",
+            "diego_linux",
+            "Diego Linux",
+            false,
+            320_u64,
+            19_u64,
+            &["Regular"][..],
+        ),
+        (
+            "7001003",
+            "mika_dev",
+            "Mika",
+            false,
+            2400_u64,
+            83_u64,
+            &["VIP"][..],
+        ),
+        (
+            "7001004",
+            "carlos_live",
+            "Carlos Live",
+            false,
+            45_u64,
+            6_u64,
+            &[][..],
+        ),
     ];
     let (uid, username, display_name, is_mod, coins, msgs, tags) =
         roster[(seed as usize) % roster.len()];

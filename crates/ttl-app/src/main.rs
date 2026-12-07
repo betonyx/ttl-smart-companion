@@ -82,7 +82,13 @@ fn main() -> Result<()> {
         native_options,
         Box::new(move |cc| {
             spawn_ui_bridge(&rt_handle, &app_core, Arc::clone(&app_shared), cc.egui_ctx.clone());
-            Ok(Box::new(TtlApp::new(app_core, app_shared, config, cc)))
+            Ok(Box::new(TtlApp::new(
+                app_core,
+                rt_handle,
+                app_shared,
+                config,
+                cc,
+            )))
         }),
     );
 

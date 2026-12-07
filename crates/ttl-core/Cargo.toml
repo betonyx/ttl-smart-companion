@@ -18,6 +18,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 ttl-protocol.workspace = true
 ttl-storage.workspace = true
+ttl-tiktok.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

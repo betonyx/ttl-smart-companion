@@ -35,6 +35,10 @@ pub enum PanelId {
 impl PanelId {
     /// Core live/replayed/synthetic chat & event feed panel.
     pub const CORE_CHAT_FEED: &'static str = "core.chat_feed";
+    /// Core live gifts, leaderboard, polls, goals, and PK/Battle panel.
+    pub const CORE_GIFTS_GOALS: &'static str = "core.gifts_goals";
+    /// Core searchable Viewer CRM and profile inspector panel.
+    pub const CORE_VIEWER_CRM: &'static str = "core.viewer_crm";
     /// Core synthetic emitter and `.jsonl` session recorder/replayer panel.
     pub const CORE_SESSION_REPLAY: &'static str = "core.session_replay";
     /// Core storage diagnostics and `SystemHealth` monitor panel.

@@ -14,10 +14,12 @@ use rusqlite::{Connection, OpenFlags, params};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use ttl_protocol::{
-    EventSource, HealthSeverity, HealthSubsystem, StorageMode, SystemHealthEvent, ViewerSnapshot,
+    EventSource, HealthSeverity, HealthSubsystem, StorageMode, SystemHealthEvent, TagSource,
+    ViewerId, ViewerProfile, ViewerQuery, ViewerSnapshot, ViewerSummary,
 };
 use uuid::Uuid;
 
+use crate::crm::{self, ViewerEventUpdate};
 use crate::error::{StorageError, StorageResult};
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL};
 use crate::paths::DataPaths;
@@ -94,6 +96,34 @@ enum StorageRequest {
     UpsertViewer {
         viewer: ViewerSnapshot,
         reply: oneshot::Sender<StorageResult<()>>,
+    },
+    EnrichViewerEvent {
+        update: Box<ViewerEventUpdate>,
+        reply: oneshot::Sender<StorageResult<ViewerSnapshot>>,
+    },
+    UpdateViewerNotes {
+        user_id: ViewerId,
+        notes: String,
+        reply: oneshot::Sender<StorageResult<()>>,
+    },
+    AddViewerTag {
+        user_id: ViewerId,
+        tag: String,
+        source: TagSource,
+        reply: oneshot::Sender<StorageResult<()>>,
+    },
+    RemoveViewerTag {
+        user_id: ViewerId,
+        tag: String,
+        reply: oneshot::Sender<StorageResult<()>>,
+    },
+    QueryViewers {
+        query: ViewerQuery,
+        reply: oneshot::Sender<StorageResult<Vec<ViewerSummary>>>,
+    },
+    GetViewerProfile {
+        user_id: ViewerId,
+        reply: oneshot::Sender<StorageResult<Option<ViewerProfile>>>,
     },
     ListSessions {
         limit: u32,
@@ -269,6 +299,98 @@ impl StorageHandle {
         rx.await.map_err(|_| StorageError::ActorClosed)?
     }
 
+    /// Upserts/enriches a viewer interaction in the CRM, accounting coins strictly on
+    /// `EventSource::Live` settled gifts and never mutating DB state on `EventSource::Replay`.
+    pub async fn enrich_viewer_event(
+        &self,
+        update: ViewerEventUpdate,
+    ) -> StorageResult<ViewerSnapshot> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::EnrichViewerEvent {
+                update: Box::new(update),
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Updates the editable `custom_notes` field for a viewer in SQLite.
+    pub async fn update_viewer_notes(
+        &self,
+        user_id: ViewerId,
+        notes: String,
+    ) -> StorageResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::UpdateViewerNotes {
+                user_id,
+                notes,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Adds a manual or automatic tag to a viewer in `viewer_tags`.
+    pub async fn add_viewer_tag(
+        &self,
+        user_id: ViewerId,
+        tag: String,
+        source: TagSource,
+    ) -> StorageResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::AddViewerTag {
+                user_id,
+                tag,
+                source,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Removes a tag from a viewer in `viewer_tags`.
+    pub async fn remove_viewer_tag(&self, user_id: ViewerId, tag: String) -> StorageResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::RemoveViewerTag {
+                user_id,
+                tag,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Searches, filters, and sorts viewers from the CRM.
+    pub async fn query_viewers(&self, query: ViewerQuery) -> StorageResult<Vec<ViewerSummary>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::QueryViewers { query, reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Fetches a full viewer profile including notes, tags, and session history.
+    pub async fn get_viewer_profile(
+        &self,
+        user_id: ViewerId,
+    ) -> StorageResult<Option<ViewerProfile>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::GetViewerProfile { user_id, reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
     /// Lists recent session records ordered by start time descending.
     pub async fn list_sessions(&self, limit: u32) -> StorageResult<Vec<SessionRecord>> {
         let (reply, rx) = oneshot::channel();
@@ -337,6 +459,71 @@ fn run_actor_loop(
                     upsert_viewer_row(conn, &viewer)
                 } else {
                     Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::EnrichViewerEvent { update, reply } => {
+                let writable = mode == StorageMode::ReadWrite;
+                let res = match &conn_opt {
+                    Some(conn) => crm::enrich_viewer_event(conn, &update, writable),
+                    None => Ok(update.viewer),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::UpdateViewerNotes {
+                user_id,
+                notes,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    crm::update_viewer_notes(conn, &user_id, &notes)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::AddViewerTag {
+                user_id,
+                tag,
+                source,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    crm::add_viewer_tag(conn, &user_id, &tag, source)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::RemoveViewerTag {
+                user_id,
+                tag,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    crm::remove_viewer_tag(conn, &user_id, &tag)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::QueryViewers { query, reply } => {
+                let res = match &conn_opt {
+                    Some(conn) => crm::query_viewers(conn, &query),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::GetViewerProfile { user_id, reply } => {
+                let res = match &conn_opt {
+                    Some(conn) => crm::get_viewer_profile(conn, &user_id),
+                    None => Ok(None),
                 };
                 let _ = reply.send(res);
             }
@@ -801,5 +988,168 @@ mod tests {
         prune_old_backups(backups, MAX_RETAINED_BACKUPS).unwrap();
         let remaining = fs::read_dir(backups).unwrap().count();
         assert_eq!(remaining, MAX_RETAINED_BACKUPS);
+    }
+
+    #[tokio::test]
+    async fn viewer_crm_tracks_live_coins_without_replay_pollution_and_persists_notes_tags() {
+        use ttl_protocol::{CrmAutoTagConfig, ViewerSortBy};
+
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path());
+        let startup = StorageHandle::open(paths.clone(), StorageOpenOptions::default()).unwrap();
+        let handle = startup.handle;
+        let session_id = Uuid::new_v4();
+        let auto_tags = CrmAutoTagConfig {
+            regular_message_threshold: 2,
+            regular_session_threshold: 3,
+            vip_coins_threshold: 500,
+        };
+
+        let base_viewer = ViewerSnapshot {
+            user_id: ViewerId::new("88001"),
+            sec_uid: Some("sec_88001".to_owned()),
+            username: "valeria_vr".to_owned(),
+            display_name: "Valeria".to_owned(),
+            is_tiktok_mod: true,
+            is_local_mod_whitelisted: false,
+            total_coins_gifted: 0,
+            message_count: 0,
+            tags: Vec::new(),
+        };
+
+        // 1. Two live chat messages trigger the 'Regular' auto-tag.
+        for _ in 0..2 {
+            let snap = handle
+                .enrich_viewer_event(ViewerEventUpdate {
+                    session_id,
+                    room_handle: "@creator".to_owned(),
+                    source: EventSource::Live,
+                    viewer: base_viewer.clone(),
+                    message_delta: 1,
+                    likes_delta: 0,
+                    settled_coins_delta: 0,
+                    auto_tags: auto_tags.clone(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(snap.total_coins_gifted, 0);
+        }
+
+        // 2. Unsettled gift streak frame (settled_coins_delta = 0) does NOT add coins.
+        let mid_streak = handle
+            .enrich_viewer_event(ViewerEventUpdate {
+                session_id,
+                room_handle: "@creator".to_owned(),
+                source: EventSource::Live,
+                viewer: base_viewer.clone(),
+                message_delta: 0,
+                likes_delta: 0,
+                settled_coins_delta: 0,
+                auto_tags: auto_tags.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(mid_streak.total_coins_gifted, 0);
+        assert!(mid_streak.tags.contains(&"Regular".to_owned()));
+
+        // 3. Settled live gift adds coins and triggers 'VIP' auto-tag.
+        let settled = handle
+            .enrich_viewer_event(ViewerEventUpdate {
+                session_id,
+                room_handle: "@creator".to_owned(),
+                source: EventSource::Live,
+                viewer: base_viewer.clone(),
+                message_delta: 0,
+                likes_delta: 0,
+                settled_coins_delta: 600,
+                auto_tags: auto_tags.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(settled.total_coins_gifted, 600);
+        assert_eq!(settled.message_count, 2);
+        assert!(settled.tags.contains(&"VIP".to_owned()));
+
+        // 4. Replay event MUST NOT pollute message_count or total_coins_gifted!
+        let replayed = handle
+            .enrich_viewer_event(ViewerEventUpdate {
+                session_id: Uuid::new_v4(),
+                room_handle: "@creator".to_owned(),
+                source: EventSource::Replay,
+                viewer: base_viewer.clone(),
+                message_delta: 1,
+                likes_delta: 10,
+                settled_coins_delta: 9999,
+                auto_tags: auto_tags.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed.total_coins_gifted, 600);
+        assert_eq!(replayed.message_count, 2);
+
+        // 5. Add manual tag + custom notes, then close and reopen DB to verify durability.
+        handle
+            .add_viewer_tag(
+                ViewerId::new("88001"),
+                "Artist".to_owned(),
+                TagSource::Manual,
+            )
+            .await
+            .unwrap();
+        handle
+            .update_viewer_notes(
+                ViewerId::new("88001"),
+                "Commissioned VRChat avatar".to_owned(),
+            )
+            .await
+            .unwrap();
+
+        handle.shutdown().await;
+
+        let reopened = StorageHandle::open(paths, StorageOpenOptions::default()).unwrap();
+        let profile = reopened
+            .handle
+            .get_viewer_profile(ViewerId::new("88001"))
+            .await
+            .unwrap()
+            .expect("viewer profile should persist across reopen");
+
+        assert_eq!(profile.summary.total_coins_gifted, 600);
+        assert_eq!(profile.summary.message_count, 2);
+        assert_eq!(profile.custom_notes, "Commissioned VRChat avatar");
+        assert!(profile.summary.tags.iter().any(|t| t.tag == "Artist" && t.source == TagSource::Manual));
+        assert!(profile.summary.tags.iter().any(|t| t.tag == "VIP" && t.source == TagSource::Auto));
+        assert_eq!(profile.sessions.len(), 1);
+        assert_eq!(profile.sessions[0].coins_gifted, 600);
+
+        // 6. Search by username and tag filter.
+        let found = reopened
+            .handle
+            .query_viewers(ViewerQuery {
+                search: Some("@valeria".to_owned()),
+                tag: Some("VIP".to_owned()),
+                sort_by: ViewerSortBy::TotalCoins,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].user_id, ViewerId::new("88001"));
+
+        // 7. Remove manual tag.
+        reopened
+            .handle
+            .remove_viewer_tag(ViewerId::new("88001"), "Artist".to_owned())
+            .await
+            .unwrap();
+        let after_remove = reopened
+            .handle
+            .get_viewer_profile(ViewerId::new("88001"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!after_remove.summary.tags.iter().any(|t| t.tag == "Artist"));
+
+        reopened.handle.shutdown().await;
     }
 }

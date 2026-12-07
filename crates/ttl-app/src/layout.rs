@@ -1,5 +1,6 @@
-//! Dynamic `PanelId` registry and portable `./data/layouts/<name>.json`
-//! persistence with tombstone preservation for disabled addon panels.
+//! Dynamic `PanelId` registry, Starter Workspace Presets (`R.05`), and portable
+//! `./data/layouts/<name>.json` persistence with tombstone preservation for
+//! disabled addon panels.
 //!
 //! Per SRS Section 5.2, layout files persist strictly the OS-agnostic dock tree
 //! topology (splits, relative ratios, tab order, `PanelId`s) and never OS-specific
@@ -14,6 +15,111 @@ use ttl_storage::{StorageError, StorageResult, write_bytes_atomic};
 
 /// Current schema version for portable `./data/layouts/<name>.json` files.
 pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+
+/// Curated Starter Workspace Presets (SRS `R.05`, Section 5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspacePreset {
+    /// Moderation-focused 3-column workstation (Chat + Gifts/Goals + Viewer CRM + Replay/Health).
+    DesktopModeration,
+    /// Low-clutter layout for work & music streams (Chat/Gifts primary + CRM/Replay side).
+    WorkMusic,
+    /// High-visibility layout tailored for VRChat creators (Chat + prominent Gifts/Goals).
+    VrchatCreator,
+}
+
+impl WorkspacePreset {
+    /// All built-in Starter Workspace Presets in display order.
+    pub const ALL: [Self; 3] = [Self::DesktopModeration, Self::WorkMusic, Self::VrchatCreator];
+
+    /// Canonical portable layout filename stem stored under `./data/layouts/<name>.json`.
+    #[must_use]
+    pub const fn layout_name(self) -> &'static str {
+        match self {
+            Self::DesktopModeration => "desktop_moderation",
+            Self::WorkMusic => "work_music",
+            Self::VrchatCreator => "vrchat_creator",
+        }
+    }
+
+    /// Localization key for the preset display label.
+    #[must_use]
+    pub const fn title_i18n_key(self) -> &'static str {
+        match self {
+            Self::DesktopModeration => "preset.desktop_moderation",
+            Self::WorkMusic => "preset.work_music",
+            Self::VrchatCreator => "preset.vrchat_creator",
+        }
+    }
+
+    /// Parses a preset from its canonical layout name, if it matches a built-in preset.
+    #[must_use]
+    pub fn from_layout_name(name: &str) -> Option<Self> {
+        match name {
+            "desktop_moderation" => Some(Self::DesktopModeration),
+            "work_music" => Some(Self::WorkMusic),
+            "vrchat_creator" => Some(Self::VrchatCreator),
+            _ => None,
+        }
+    }
+
+    /// Builds the curated `DockState<PanelId>` for this preset.
+    #[must_use]
+    pub fn build_dock_state(self) -> DockState<PanelId> {
+        match self {
+            Self::DesktopModeration => {
+                let mut dock = DockState::new(vec![PanelId::core("chat_feed")]);
+                let surface = dock.main_surface_mut();
+                let [_, right] = surface.split_right(
+                    NodeIndex::root(),
+                    0.46,
+                    vec![PanelId::core("gifts_goals")],
+                );
+                let [middle, far_right] =
+                    surface.split_right(right, 0.56, vec![PanelId::core("session_replay")]);
+                let _ = surface.split_below(middle, 0.50, vec![PanelId::core("viewer_crm")]);
+                let _ = surface.split_below(far_right, 0.55, vec![PanelId::core("system_health")]);
+                dock
+            }
+            Self::WorkMusic => {
+                let mut dock = DockState::new(vec![
+                    PanelId::core("chat_feed"),
+                    PanelId::core("gifts_goals"),
+                ]);
+                let surface = dock.main_surface_mut();
+                let [_, right] =
+                    surface.split_right(NodeIndex::root(), 0.64, vec![PanelId::core("viewer_crm")]);
+                let _ = surface.split_below(
+                    right,
+                    0.56,
+                    vec![
+                        PanelId::core("session_replay"),
+                        PanelId::core("system_health"),
+                    ],
+                );
+                dock
+            }
+            Self::VrchatCreator => {
+                let mut dock = DockState::new(vec![PanelId::core("chat_feed")]);
+                let surface = dock.main_surface_mut();
+                let [_, right] = surface.split_right(
+                    NodeIndex::root(),
+                    0.56,
+                    vec![PanelId::core("gifts_goals")],
+                );
+                let _ = surface.split_below(
+                    right,
+                    0.58,
+                    vec![
+                        PanelId::core("viewer_crm"),
+                        PanelId::core("session_replay"),
+                        PanelId::core("system_health"),
+                    ],
+                );
+                dock
+            }
+        }
+    }
+}
 
 /// Metadata describing a registered UI panel.
 #[derive(Debug, Clone)]
@@ -31,15 +137,23 @@ pub struct PanelRegistry {
 }
 
 impl PanelRegistry {
-    /// Creates the M1 Core panel registry (`core.chat_feed`, `core.session_replay`,
-    /// `core.system_health`).
+    /// Creates the M2 Core panel registry (`core.chat_feed`, `core.gifts_goals`,
+    /// `core.viewer_crm`, `core.session_replay`, `core.system_health`).
     #[must_use]
-    pub fn m1_default() -> Self {
+    pub fn m2_default() -> Self {
         Self {
             panels: vec![
                 RegisteredPanel {
                     id: PanelId::core("chat_feed"),
                     title_i18n_key: "panel.core.chat_feed",
+                },
+                RegisteredPanel {
+                    id: PanelId::core("gifts_goals"),
+                    title_i18n_key: "panel.core.gifts_goals",
+                },
+                RegisteredPanel {
+                    id: PanelId::core("viewer_crm"),
+                    title_i18n_key: "panel.core.viewer_crm",
                 },
                 RegisteredPanel {
                     id: PanelId::core("session_replay"),
@@ -109,21 +223,10 @@ pub enum PortableDockNode {
     },
 }
 
-/// Builds the default M1 dock topology:
-/// Left (62%): `core.chat_feed`
-/// Right Top (55%): `core.session_replay`
-/// Right Bottom (45%): `core.system_health`
+/// Builds the default M2 dock topology (`WorkspacePreset::DesktopModeration`).
 #[must_use]
 pub fn default_dock_state() -> DockState<PanelId> {
-    let mut dock_state = DockState::new(vec![PanelId::core("chat_feed")]);
-    let surface = dock_state.main_surface_mut();
-    let [_, right] = surface.split_right(
-        NodeIndex::root(),
-        0.62,
-        vec![PanelId::core("session_replay")],
-    );
-    let _ = surface.split_below(right, 0.55, vec![PanelId::core("system_health")]);
-    dock_state
+    WorkspacePreset::DesktopModeration.build_dock_state()
 }
 
 /// Extracts the portable topology from a live `DockState<PanelId>`.
@@ -133,6 +236,8 @@ pub fn export_portable_layout(dock_state: &DockState<PanelId>) -> PortableLayout
     let root = extract_node(tree, NodeIndex::root()).unwrap_or_else(|| PortableDockNode::Leaf {
         tabs: vec![
             PanelId::core("chat_feed"),
+            PanelId::core("gifts_goals"),
+            PanelId::core("viewer_crm"),
             PanelId::core("session_replay"),
             PanelId::core("system_health"),
         ],
@@ -268,15 +373,20 @@ pub fn save_layout(path: &Path, dock_state: &DockState<PanelId>) -> StorageResul
     write_bytes_atomic(path, &json)
 }
 
-/// Loads a portable layout from JSON, falling back to [`default_dock_state`]
-/// if the file does not exist or cannot be parsed.
+/// Loads a portable layout from JSON, falling back to the matching preset or
+/// [`default_dock_state`] if the file does not exist or cannot be parsed.
 #[must_use]
-pub fn load_layout_or_default(path: &Path) -> DockState<PanelId> {
+pub fn load_layout_or_default(path: &Path, fallback_preset: Option<WorkspacePreset>) -> DockState<PanelId> {
+    let fallback = || {
+        fallback_preset
+            .map(WorkspacePreset::build_dock_state)
+            .unwrap_or_else(default_dock_state)
+    };
     let Ok(bytes) = std::fs::read(path) else {
-        return default_dock_state();
+        return fallback();
     };
     let Ok(portable) = serde_json::from_slice::<PortableLayout>(&bytes) else {
-        return default_dock_state();
+        return fallback();
     };
     import_portable_layout(&portable)
 }
@@ -297,15 +407,43 @@ mod tests {
         dock.push_to_first_leaf(addon_panel.clone());
 
         save_layout(&layout_path, &dock).unwrap();
-        let reloaded = load_layout_or_default(&layout_path);
+        let reloaded = load_layout_or_default(&layout_path, None);
 
         let all_tabs: Vec<PanelId> = reloaded
             .iter_all_tabs()
             .map(|(_, tab)| tab.clone())
             .collect();
         assert!(all_tabs.contains(&PanelId::core("chat_feed")));
+        assert!(all_tabs.contains(&PanelId::core("gifts_goals")));
+        assert!(all_tabs.contains(&PanelId::core("viewer_crm")));
         assert!(all_tabs.contains(&PanelId::core("session_replay")));
         assert!(all_tabs.contains(&PanelId::core("system_health")));
         assert!(all_tabs.contains(&addon_panel));
+    }
+
+    #[test]
+    fn workspace_presets_switch_and_persist_cleanly_to_layouts_dir() {
+        let dir = TempDir::new().unwrap();
+        for preset in WorkspacePreset::ALL {
+            let dock = preset.build_dock_state();
+            let path = dir.path().join(format!("{}.json", preset.layout_name()));
+            save_layout(&path, &dock).unwrap();
+            assert!(path.exists());
+
+            let reloaded = load_layout_or_default(&path, Some(preset));
+            let tabs: Vec<PanelId> = reloaded
+                .iter_all_tabs()
+                .map(|(_, tab)| tab.clone())
+                .collect();
+            assert!(tabs.contains(&PanelId::core("chat_feed")));
+            assert!(tabs.contains(&PanelId::core("gifts_goals")));
+            assert!(tabs.contains(&PanelId::core("viewer_crm")));
+            assert!(tabs.contains(&PanelId::core("session_replay")));
+            assert!(tabs.contains(&PanelId::core("system_health")));
+            assert_eq!(
+                WorkspacePreset::from_layout_name(preset.layout_name()),
+                Some(preset)
+            );
+        }
     }
 }

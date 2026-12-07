@@ -2,15 +2,17 @@
 //! SQLite single-writer actor for TTL Smart Companion.
 
 pub mod config;
+pub mod crm;
 pub mod db;
 pub mod error;
 pub mod migrations;
 pub mod paths;
 
 pub use config::{
-    AppConfig, AudioAliasBinding, MissingDevicePolicy, OsBindings, load_or_default_toml,
-    write_bytes_atomic, write_toml_atomic,
+    AppConfig, AudioAliasBinding, DEFAULT_SIGNER_URL, MissingDevicePolicy, OsBindings,
+    load_or_default_toml, write_bytes_atomic, write_toml_atomic,
 };
+pub use crm::ViewerEventUpdate;
 pub use db::{
     SessionRecord, StorageDiagnostics, StorageHandle, StorageOpenOptions, StorageStartup,
 };

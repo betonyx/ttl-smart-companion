@@ -155,4 +155,27 @@ mod tests {
         // 4: completely missing key returns raw key without panicking.
         assert_eq!(i18n.t("nonexistent.key"), "nonexistent.key");
     }
+
+    #[test]
+    fn en_us_and_es_mx_have_exact_key_parity() {
+        use std::collections::BTreeSet;
+
+        let en: HashMap<String, String> = serde_json::from_str(EN_US_JSON).unwrap();
+        let es: HashMap<String, String> = serde_json::from_str(ES_MX_JSON).unwrap();
+
+        let en_keys: BTreeSet<&String> = en.keys().collect();
+        let es_keys: BTreeSet<&String> = es.keys().collect();
+
+        let missing_in_es: Vec<&&String> = en_keys.difference(&es_keys).collect();
+        let missing_in_en: Vec<&&String> = es_keys.difference(&en_keys).collect();
+
+        assert!(
+            missing_in_es.is_empty(),
+            "keys present in en-US.json but missing in es-MX.json: {missing_in_es:?}"
+        );
+        assert!(
+            missing_in_en.is_empty(),
+            "keys present in es-MX.json but missing in en-US.json: {missing_in_en:?}"
+        );
+    }
 }
