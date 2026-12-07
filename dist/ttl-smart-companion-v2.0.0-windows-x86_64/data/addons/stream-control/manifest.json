@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "id": "stream-control",
+  "name": "Stream Control & Soundboard",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Local soundboard SFX triggers and OBS scene/source/mixer macro presets driven by chat commands, gifts, and automation rules.",
+  "entry_command": {
+    "windows": ["stream-control.exe"],
+    "linux": ["./stream-control"]
+  },
+  "capabilities": [
+    "events:read",
+    "obs:control",
+    "audio:play"
+  ],
+  "default_subscriptions": ["Chat", "Gift"],
+  "overlays": [],
+  "locales": [],
+  "settings_schema": [
+    {
+      "key": "audio_alias",
+      "type": "audio_alias",
+      "label": "Soundboard Audio Alias",
+      "description": "Logical audio alias used for soundboard SFX playback.",
+      "default": "obs_alerts"
+    },
+    {
+      "key": "sfx_volume",
+      "type": "slider",
+      "label": "Soundboard Volume",
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05,
+      "default": 0.8
+    },
+    {
+      "key": "soundboard_slots",
+      "type": "string",
+      "label": "Soundboard Slot Mappings",
+      "description": "Comma-separated trigger=file pairs (e.g. !airhorn=sfx/airhorn.ogg,!applause=sfx/applause.ogg).",
+      "default": "!airhorn=sfx/airhorn.ogg,!applause=sfx/applause.ogg,!drumroll=sfx/drumroll.ogg"
+    },
+    {
+      "key": "macro_presets",
+      "type": "string",
+      "label": "OBS/Audio Macro Presets",
+      "description": "Comma-separated name=step1;step2 presets (steps: scene:<name>, source:<scene>:<src>:<bool>, mute:<input>:<bool>, sfx:<file>).",
+      "default": "brb=scene:BRB;mute:Mic/Aux:true,live=scene:Main;mute:Mic/Aux:false,confetti=source:Main:GiftConfetti:true;sfx:sfx/chime.ogg"
+    },
+    {
+      "key": "gift_macro_trigger",
+      "type": "string",
+      "label": "Gift Macro Preset Name",
+      "default": "confetti"
+    },
+    {
+      "key": "gift_macro_min_coins",
+      "type": "int",
+      "label": "Gift Macro Min Coins",
+      "min": 1,
+      "max": 100000,
+      "default": 100
+    },
+    {
+      "key": "mod_only_commands",
+      "type": "toggle",
+      "label": "Restrict !macro & Soundboard to Mods/VIPs",
+      "default": true
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "id": "local-economy",
+  "name": "Local Viewer Economy",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Awards local viewer points from chat, likes, and gifts; persists balances in Viewer CRM metadata; supports !points, !duel, !redeem, and a live leaderboard overlay.",
+  "entry_command": {
+    "windows": ["local-economy.exe"],
+    "linux": ["./local-economy"]
+  },
+  "capabilities": [
+    "events:read",
+    "chat:send",
+    "crm:meta_write",
+    "audio:play",
+    "overlay:register"
+  ],
+  "default_subscriptions": ["Chat", "Gift", "LikeBatch"],
+  "overlays": [
+    {
+      "id": "leaderboard",
+      "path": "index.html",
+      "label": "Economy Leaderboard"
+    }
+  ],
+  "locales": [],
+  "settings_schema": [
+    {
+      "key": "currency_name",
+      "type": "string",
+      "label": "Currency Name",
+      "default": "pts"
+    },
+    {
+      "key": "points_per_message",
+      "type": "slider",
+      "label": "Points per Chat Message",
+      "min": 0.0,
+      "max": 50.0,
+      "step": 1.0,
+      "default": 5.0
+    },
+    {
+      "key": "points_per_like",
+      "type": "slider",
+      "label": "Points per Like",
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.5,
+      "default": 1.0
+    },
+    {
+      "key": "points_per_coin",
+      "type": "slider",
+      "label": "Points per Gift Coin",
+      "min": 0.0,
+      "max": 100.0,
+      "step": 1.0,
+      "default": 10.0
+    },
+    {
+      "key": "duel_cooldown_sec",
+      "type": "int",
+      "label": "Duel Cooldown (seconds)",
+      "min": 5,
+      "max": 600,
+      "default": 60
+    },
+    {
+      "key": "redemption_catalog",
+      "type": "string",
+      "label": "Redemption Catalog",
+      "description": "Comma-separated item=cost pairs (e.g. hydrate=100,stretch=250,shoutout=500).",
+      "default": "hydrate=100,stretch=250,shoutout=500"
+    },
+    {
+      "key": "alert_audio_alias",
+      "type": "audio_alias",
+      "label": "Redemption / Duel Alert Audio Alias",
+      "default": "obs_alerts"
+    }
+  ]
+}

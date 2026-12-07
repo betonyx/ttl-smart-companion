@@ -2,7 +2,10 @@
 //!
 //! Parses CLI flags (`--data-dir`), initializes `tracing`, boots an isolated
 //! multi-threaded `tokio` runtime for `ttl-core`, and runs the native `eframe`
-//! (`wgpu`) UI loop on the main OS thread.
+//! (`glow` OpenGL default, optional `wgpu`) UI loop on the main OS thread.
+
+#[cfg(not(any(feature = "glow", feature = "wgpu")))]
+compile_error!("Enable either the `glow` (default) or `wgpu` Cargo feature on `ttl-app`.");
 
 mod app;
 mod bridge;
@@ -67,7 +70,10 @@ fn main() -> Result<()> {
     }
 
     let native_options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
+        renderer: selected_renderer(),
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         viewport: egui::ViewportBuilder::default()
             .with_title("TTL Smart Companion")
             .with_inner_size([1280.0, 780.0])
@@ -102,6 +108,17 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn selected_renderer() -> eframe::Renderer {
+    #[cfg(feature = "glow")]
+    {
+        eframe::Renderer::Glow
+    }
+    #[cfg(all(not(feature = "glow"), feature = "wgpu"))]
+    {
+        eframe::Renderer::Wgpu
+    }
 }
 
 fn init_tracing() {

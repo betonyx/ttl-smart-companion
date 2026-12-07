@@ -17,6 +17,12 @@ use ttl_protocol::{
 const MAX_FEED_EVENTS: usize = 500;
 const MAX_GIFT_EVENTS: usize = 200;
 const MAX_HEALTH_ALERTS: usize = 200;
+const MAX_MOD_AUDIT_ENTRIES: usize = 200;
+const MAX_SESSION_GIFTERS: usize = 500;
+const MAX_TRACKED_POLLS: usize = 50;
+const MAX_TRACKED_GOALS: usize = 50;
+const MAX_CRM_VIEWERS: usize = 200;
+const MAX_WHITELISTED_MODS: usize = 500;
 
 /// Timestamped health alert stored for `core.system_health`.
 #[derive(Debug, Clone)]
@@ -127,13 +133,16 @@ impl UiSharedState {
                     entry.display_name = gift.viewer.display_name.clone();
                     entry.total_coins = entry.total_coins.saturating_add(coins);
                     entry.gift_count = entry.gift_count.saturating_add(1);
+                    self.prune_session_gifters();
                 }
             }
             CoreEvent::PollUpdate(poll) => {
                 self.polls.insert(poll.poll_id.clone(), (**poll).clone());
+                self.prune_polls();
             }
             CoreEvent::GoalUpdate(goal) => {
                 self.goals.insert(goal.goal_id.clone(), (**goal).clone());
+                self.prune_goals();
             }
             CoreEvent::BattleUpdate(battle) => {
                 self.battle = Some((**battle).clone());
@@ -169,7 +178,7 @@ impl UiSharedState {
                             error_detail: None,
                         },
                     );
-                    self.mod_audit_entries.truncate(200);
+                    self.mod_audit_entries.truncate(MAX_MOD_AUDIT_ENTRIES);
                 }
             }
             _ => {}
@@ -203,6 +212,46 @@ impl UiSharedState {
             timestamp_utc,
             event,
         });
+    }
+
+    fn prune_session_gifters(&mut self) {
+        while self.session_gifters.len() > MAX_SESSION_GIFTERS {
+            let lowest_key = self
+                .session_gifters
+                .iter()
+                .min_by_key(|(_, entry)| (entry.total_coins, entry.gift_count))
+                .map(|(k, _)| k.clone());
+            if let Some(key) = lowest_key {
+                self.session_gifters.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_polls(&mut self) {
+        while self.polls.len() > MAX_TRACKED_POLLS {
+            let evict_key = self
+                .polls
+                .iter()
+                .find(|(_, p)| p.status != ttl_protocol::PollStatus::Active)
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.polls.keys().next().cloned());
+            if let Some(key) = evict_key {
+                self.polls.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_goals(&mut self) {
+        while self.goals.len() > MAX_TRACKED_GOALS {
+            let Some(key) = self.goals.keys().next().cloned() else {
+                break;
+            };
+            self.goals.remove(&key);
+        }
     }
 
     /// Clears the event feed ring buffer.
@@ -270,7 +319,8 @@ pub fn spawn_crm_query(
     }
     let core = core.clone();
     rt.spawn(async move {
-        let rows = core.query_viewers(query).await.unwrap_or_default();
+        let mut rows = core.query_viewers(query).await.unwrap_or_default();
+        rows.truncate(MAX_CRM_VIEWERS);
         if let Ok(mut guard) = shared.lock() {
             guard.crm_viewers = rows;
             guard.crm_loading = false;
@@ -306,12 +356,95 @@ pub fn spawn_mod_audit_refresh(
 ) {
     let core = core.clone();
     rt.spawn(async move {
-        let audits = core.query_moderation_audit(100).await.unwrap_or_default();
-        let mods = core.list_whitelisted_mods().await.unwrap_or_default();
+        let mut audits = core.query_moderation_audit(100).await.unwrap_or_default();
+        audits.truncate(MAX_MOD_AUDIT_ENTRIES);
+        let mut mods = core.list_whitelisted_mods().await.unwrap_or_default();
+        mods.truncate(MAX_WHITELISTED_MODS);
         if let Ok(mut guard) = shared.lock() {
             guard.mod_audit_entries = audits;
             guard.whitelisted_mods = mods;
         }
         ctx.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttl_protocol::{GoalType, PollStatus, ViewerSnapshot};
+    use uuid::Uuid;
+
+    fn make_envelope(seq: u64, payload: CoreEvent) -> Arc<EventEnvelope> {
+        Arc::new(EventEnvelope {
+            event_id: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
+            seq,
+            timestamp_utc: Utc::now(),
+            offset_ms: seq,
+            source: EventSource::Synthetic,
+            payload,
+        })
+    }
+
+    #[test]
+    fn ui_shared_state_enforces_strict_bounds_on_all_ring_buffers() {
+        let mut state = UiSharedState::default();
+        let mut seq = 0u64;
+
+        for i in 0..(MAX_SESSION_GIFTERS + 50) {
+            seq += 1;
+            let viewer = ViewerSnapshot {
+                user_id: ViewerId::new(format!("uid_{i}")),
+                sec_uid: None,
+                username: format!("user_{i}"),
+                display_name: format!("User {i}"),
+                is_tiktok_mod: false,
+                is_local_mod_whitelisted: false,
+                total_coins_gifted: 0,
+                message_count: 0,
+                tags: Vec::new(),
+            };
+            let gift = GiftEvent {
+                viewer,
+                gift_id: "1".to_owned(),
+                gift_name: "Rose".to_owned(),
+                diamond_cost: (i as u64) + 1,
+                repeat_count: 1,
+                repeat_end: true,
+                combo_group_id: format!("grp_{i}"),
+            };
+            state.push_envelope(make_envelope(seq, CoreEvent::Gift(Box::new(gift))));
+        }
+
+        for i in 0..(MAX_TRACKED_POLLS + 20) {
+            seq += 1;
+            let poll = PollUpdateEvent {
+                poll_id: format!("poll_{i:04}"),
+                question: "Q?".to_owned(),
+                options: Vec::new(),
+                status: PollStatus::Ended,
+            };
+            state.push_envelope(make_envelope(seq, CoreEvent::PollUpdate(Box::new(poll))));
+        }
+
+        for i in 0..(MAX_TRACKED_GOALS + 20) {
+            seq += 1;
+            let goal = GoalUpdateEvent {
+                goal_id: format!("goal_{i:04}"),
+                goal_type: GoalType::Gift,
+                description: "Goal".to_owned(),
+                current_value: 1,
+                target_value: 10,
+                completed: false,
+            };
+            state.push_envelope(make_envelope(seq, CoreEvent::GoalUpdate(Box::new(goal))));
+        }
+
+        assert!(state.feed_events.len() <= MAX_FEED_EVENTS);
+        assert!(state.gift_events.len() <= MAX_GIFT_EVENTS);
+        assert!(state.session_gifters.len() <= MAX_SESSION_GIFTERS);
+        assert!(state.polls.len() <= MAX_TRACKED_POLLS);
+        assert!(state.goals.len() <= MAX_TRACKED_GOALS);
+        assert!(state.health_alerts.len() <= MAX_HEALTH_ALERTS);
+    }
 }

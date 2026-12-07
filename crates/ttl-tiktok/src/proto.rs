@@ -58,7 +58,8 @@ pub struct PushHeader {
     pub value: String,
 }
 
-/// Inner Webcast batch container carried in [`PushFrame::payload`].
+/// Inner Webcast batch container carried in [`PushFrame::payload`] and returned
+/// by TikTok/EulerStream `/webcast/fetch` responses.
 #[derive(Clone, PartialEq, Message)]
 pub struct WebcastResponse {
     /// Individual typed Webcast messages in this push packet.
@@ -73,12 +74,24 @@ pub struct WebcastResponse {
     /// Server timestamp.
     #[prost(int64, tag = "4")]
     pub now: i64,
-    /// Opaque internal extension string echoed in acks.
+    /// Opaque internal extension string echoed in acks and WS query params.
     #[prost(string, tag = "5")]
     pub internal_ext: String,
+    /// Transport fetch type indicator (`1` = polling, `2` = websocket).
+    #[prost(int32, tag = "6")]
+    pub fetch_type: i32,
+    /// Key-value routing query parameters appended to [`Self::push_server`].
+    #[prost(btree_map = "string, string", tag = "7")]
+    pub route_params: std::collections::BTreeMap<String, String>,
+    /// Recommended WebSocket heartbeat duration in milliseconds.
+    #[prost(int64, tag = "8")]
+    pub heartbeat_duration: i64,
     /// Whether the server expects an `ack` PushFrame for this packet.
     #[prost(bool, tag = "9")]
     pub need_ack: bool,
+    /// Signed WebSocket push server base URL (`wss://...`).
+    #[prost(string, tag = "10")]
+    pub push_server: String,
 }
 
 /// Single typed event entry inside [`WebcastResponse`].
@@ -733,6 +746,7 @@ mod tests {
             now: 1_700_000_000,
             internal_ext: "ext_token".to_owned(),
             need_ack,
+            ..Default::default()
         };
         let raw = resp.encode_to_vec();
         let (payload, headers, encoding) = if gzip {

@@ -180,8 +180,8 @@ async fn run_ingest_loop(
     state_tx: watch::Sender<ConnectionState>,
     cancel: CancellationToken,
 ) {
-        let normalized_handle = match normalize_room_handle(&room_handle) {
-            Ok(h) => format!("@{h}"),
+        let clean_handle = match normalize_room_handle(&room_handle) {
+            Ok(h) => h,
             Err(err) => {
                 let state = ConnectionState::FatalError {
                     room_handle: room_handle.clone(),
@@ -192,6 +192,7 @@ async fn run_ingest_loop(
                 return;
             }
         };
+        let display_handle = format!("@{clean_handle}");
 
         let mut backoff = ExponentialBackoff::new(
             config.initial_backoff,
@@ -211,7 +212,7 @@ async fn run_ingest_loop(
                 &state_tx,
                 &event_tx,
                 ConnectionState::Signing {
-                    room_handle: normalized_handle.clone(),
+                    room_handle: display_handle.clone(),
                 },
             )
             .await;
@@ -221,16 +222,22 @@ async fn run_ingest_loop(
                     publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
                     return;
                 }
-                res = signer.sign_room_url(&normalized_handle, cursor.as_deref()) => res,
+                res = signer.sign_room_url(&clean_handle, cursor.as_deref()) => res,
             };
 
             let params = match signed {
                 Ok(params) => params,
                 Err(err) if err.is_retryable() => {
+                    warn!(
+                        room = %clean_handle,
+                        code = err.code(),
+                        error = %err,
+                        "Retryable TikTok signer failure"
+                    );
                     if !schedule_reconnect(
                         &config,
                         &mut backoff,
-                        &normalized_handle,
+                        &display_handle,
                         err.to_string(),
                         &state_tx,
                         &event_tx,
@@ -243,8 +250,14 @@ async fn run_ingest_loop(
                     continue;
                 }
                 Err(err) => {
+                    warn!(
+                        room = %clean_handle,
+                        code = err.code(),
+                        error = %err,
+                        "Fatal TikTok signer failure"
+                    );
                     let state = ConnectionState::FatalError {
-                        room_handle: normalized_handle.clone(),
+                        room_handle: display_handle.clone(),
                         code: err.code().to_owned(),
                         message: err.to_string(),
                     };
@@ -262,7 +275,7 @@ async fn run_ingest_loop(
                 &state_tx,
                 &event_tx,
                 ConnectionState::Connecting {
-                    room_handle: normalized_handle.clone(),
+                    room_handle: display_handle.clone(),
                 },
             )
             .await;
@@ -271,7 +284,7 @@ async fn run_ingest_loop(
                 Ok(req) => req,
                 Err(err) => {
                     let state = ConnectionState::FatalError {
-                        room_handle: normalized_handle.clone(),
+                        room_handle: display_handle.clone(),
                         code: "TIKTOK_INVALID_WS_URL".to_owned(),
                         message: err,
                     };
@@ -294,7 +307,7 @@ async fn run_ingest_loop(
                     if !schedule_reconnect(
                         &config,
                         &mut backoff,
-                        &normalized_handle,
+                        &display_handle,
                         format!("WebSocket handshake failed: {err}"),
                         &state_tx,
                         &event_tx,
@@ -310,7 +323,7 @@ async fn run_ingest_loop(
                     if !schedule_reconnect(
                         &config,
                         &mut backoff,
-                        &normalized_handle,
+                        &display_handle,
                         "WebSocket handshake timed out".to_owned(),
                         &state_tx,
                         &event_tx,
@@ -330,7 +343,7 @@ async fn run_ingest_loop(
                 &state_tx,
                 &event_tx,
                 ConnectionState::Connected {
-                    room_handle: normalized_handle.clone(),
+                    room_handle: display_handle.clone(),
                     room_id: params.room_id.clone(),
                 },
             )
@@ -423,7 +436,7 @@ async fn run_ingest_loop(
             if !schedule_reconnect(
                 &config,
                 &mut backoff,
-                &normalized_handle,
+                &display_handle,
                 disconnect_reason,
                 &state_tx,
                 &event_tx,
@@ -619,6 +632,7 @@ mod tests {
                 now: 1,
                 internal_ext: "ack_me".to_owned(),
                 need_ack: true,
+                ..Default::default()
             };
             let frame = PushFrame {
                 seq_id: 1,
@@ -744,5 +758,50 @@ mod tests {
             }
         }
         assert!(saw_critical);
+    }
+
+    #[tokio::test]
+    async fn signer_http_error_is_not_masked_as_room_offline_and_strips_at_handle() {
+        let signer = Arc::new(MockSignatureProvider::scripted(
+            vec![Err(SignerError::HttpError {
+                status: 404,
+                endpoint: "https://signer.example/webcast/fetch?unique_id=g4p_".to_owned(),
+                snippet: "Cannot GET /webcast/fetch".to_owned(),
+            })],
+            Err(SignerError::HttpError {
+                status: 404,
+                endpoint: "https://signer.example/webcast/fetch?unique_id=g4p_".to_owned(),
+                snippet: "Cannot GET /webcast/fetch".to_owned(),
+            }),
+        ));
+        let signer_ref = Arc::clone(&signer);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Disconnected);
+        let cancel = CancellationToken::new();
+
+        IngestSession::default()
+            .run("  @g4p_ ".to_owned(), signer, event_tx, state_tx, cancel)
+            .await;
+
+        let calls = signer_ref.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "g4p_");
+
+        assert!(matches!(
+            &*state_rx.borrow(),
+            ConnectionState::FatalError { code, message, .. }
+            if code == "TIKTOK_SIGNER_HTTP_ERROR" && message.contains("404")
+        ));
+
+        let mut saw_http_error = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let CoreEvent::SystemHealth(h) = ev {
+                assert_ne!(h.code, "TIKTOK_ROOM_OFFLINE");
+                if h.code == "TIKTOK_SIGNER_HTTP_ERROR" && h.message.contains("Cannot GET") {
+                    saw_http_error = true;
+                }
+            }
+        }
+        assert!(saw_http_error);
     }
 }

@@ -20,6 +20,16 @@ pub enum SignerError {
     /// Transient timeout, network error, or HTTP 5xx response (retryable).
     #[error("transient signer failure: {0}")]
     Transient(String),
+    /// Signer returned an unexpected non-2xx HTTP status (never masked as `RoomOffline`).
+    #[error("signer HTTP {status} from {endpoint}: {snippet}")]
+    HttpError {
+        /// HTTP status code returned by the signer or room-resolution endpoint.
+        status: u16,
+        /// Redacted endpoint URL (API keys/tokens stripped).
+        endpoint: String,
+        /// Truncated diagnostic snippet from the response body.
+        snippet: String,
+    },
     /// Signer returned a payload that could not be parsed into WebSocket parameters.
     #[error("malformed signer response: {0}")]
     MalformedResponse(String),
@@ -41,6 +51,7 @@ impl SignerError {
             Self::AuthFailed(_) => "TIKTOK_SIGNER_AUTH_FAILED",
             Self::InvalidEndpoint(_) => "TIKTOK_SIGNER_INVALID_ENDPOINT",
             Self::Transient(_) => "TIKTOK_SIGNER_TRANSIENT",
+            Self::HttpError { .. } => "TIKTOK_SIGNER_HTTP_ERROR",
             Self::MalformedResponse(_) => "TIKTOK_SIGNER_MALFORMED",
         }
     }

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "root": {
+    "kind": "horizontal",
+    "fraction": 0.64,
+    "left": {
+      "kind": "leaf",
+      "tabs": [
+        "core.chat_feed",
+        "core.gifts_goals"
+      ],
+      "active": 0
+    },
+    "right": {
+      "kind": "vertical",
+      "fraction": 0.56,
+      "top": {
+        "kind": "leaf",
+        "tabs": [
+          "core.viewer_crm",
+          "core.mod_audit",
+          "core.obs_control"
+        ],
+        "active": 0
+      },
+      "bottom": {
+        "kind": "leaf",
+        "tabs": [
+          "core.audio_tts",
+          "core.rule_engine",
+          "core.session_replay",
+          "core.addon_manager",
+          "core.system_health"
+        ],
+        "active": 0
+      }
+    }
+  }
+}

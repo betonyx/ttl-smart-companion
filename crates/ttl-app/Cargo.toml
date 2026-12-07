@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Thin native eframe/egui + egui_dock (wgpu) binary shell for TTL Smart Companion."
+description = "Thin native eframe/egui + egui_dock (glow default, optional wgpu) binary shell for TTL Smart Companion."
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
 
 [lints]
 workspace = true

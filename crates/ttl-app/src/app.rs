@@ -1025,7 +1025,19 @@ impl eframe::App for TtlApp {
         }
     }
 
+    #[cfg(feature = "glow")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.handle_app_exit();
+    }
+
+    #[cfg(not(feature = "glow"))]
     fn on_exit(&mut self) {
+        self.handle_app_exit();
+    }
+}
+
+impl TtlApp {
+    fn handle_app_exit(&mut self) {
         self.zeroize_auth_drafts();
         if self.core.diagnostics().mode == StorageMode::ReadWrite {
             let path = self.core.paths().layout_file(&self.config.active_layout);

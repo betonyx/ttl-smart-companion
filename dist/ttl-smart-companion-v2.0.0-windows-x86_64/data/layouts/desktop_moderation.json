@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "root": {
+    "kind": "horizontal",
+    "fraction": 0.2931406,
+    "left": {
+      "kind": "leaf",
+      "tabs": [
+        "core.chat_feed"
+      ],
+      "active": 0
+    },
+    "right": {
+      "kind": "horizontal",
+      "fraction": 0.28633928,
+      "left": {
+        "kind": "vertical",
+        "fraction": 0.5,
+        "top": {
+          "kind": "leaf",
+          "tabs": [
+            "core.gifts_goals",
+            "core.mod_audit"
+          ],
+          "active": 0
+        },
+        "bottom": {
+          "kind": "leaf",
+          "tabs": [
+            "core.viewer_crm"
+          ],
+          "active": 0
+        }
+      },
+      "right": {
+        "kind": "vertical",
+        "fraction": 0.55,
+        "top": {
+          "kind": "leaf",
+          "tabs": [
+            "core.obs_control",
+            "core.audio_tts",
+            "core.rule_engine",
+            "core.session_replay"
+          ],
+          "active": 3
+        },
+        "bottom": {
+          "kind": "leaf",
+          "tabs": [
+            "core.addon_manager",
+            "core.system_health"
+          ],
+          "active": 1
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TTL Smart Companion — Live Buddies</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+    }
+    #stage {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <script>
+    (function () {
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d");
+      const buddies = new Map();
+      const palette = ["#38bdf8", "#30d158", "#ffd60a", "#ff6b6b", "#c084fc", "#f97316"];
+
+      let cfg = {
+        avatar_scale: 1.0,
+        idle_timeout_sec: 120,
+        max_buddies: 20,
+        gift_reaction_intensity: 1.5
+      };
+
+      function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+      }
+      window.addEventListener("resize", resize);
+      resize();
+
+      function hashColor(id) {
+        let h = 0;
+        for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+        return palette[h % palette.length];
+      }
+
+      function touchBuddy(viewer) {
+        if (!viewer || !viewer.user_id) return null;
+        const id = String(viewer.user_id);
+        const now = performance.now();
+        let b = buddies.get(id);
+        if (!b) {
+          if (buddies.size >= cfg.max_buddies) {
+            let oldestKey = null;
+            let oldestTs = Infinity;
+            for (const [k, v] of buddies.entries()) {
+              if (v.lastActive < oldestTs) { oldestTs = v.lastActive; oldestKey = k; }
+            }
+            if (oldestKey) buddies.delete(oldestKey);
+          }
+          b = {
+            id,
+            name: viewer.display_name || viewer.username || "Viewer",
+            color: hashColor(id),
+            x: 80 + Math.random() * Math.max(200, canvas.width - 160),
+            vx: (Math.random() < 0.5 ? -1 : 1) * (35 + Math.random() * 35),
+            yOffset: 0,
+            vy: 0,
+            bubble: "",
+            bubbleUntil: 0,
+            lastActive: now
+          };
+          buddies.set(id, b);
+        } else {
+          b.name = viewer.display_name || viewer.username || b.name;
+          b.lastActive = now;
+        }
+        return b;
+      }
+
+      function jump(buddy, power) {
+        if (!buddy) return;
+        buddy.vy = Math.max(buddy.vy, 240 * power);
+      }
+
+      function celebrateAll() {
+        for (const b of buddies.values()) {
+          jump(b, 1.2 * cfg.gift_reaction_intensity);
+        }
+      }
+
+      async function loadConfig() {
+        try {
+          const res = await fetch("/overlays/live-buddies/config.json?t=" + Date.now(), { cache: "no-store" });
+          if (res.ok) {
+            const next = await res.json();
+            cfg = Object.assign(cfg, next);
+          }
+        } catch (_) {}
+      }
+
+      function connectWs() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(proto + "//" + location.host + "/ws/events?filter=Chat,Gift,Follow,GoalUpdate,Join");
+        ws.onmessage = (ev) => {
+          try {
+            const env = JSON.parse(ev.data);
+            const p = env.payload;
+            if (!p || !p.type || !p.data) return;
+            if (p.type === "Chat") {
+              const b = touchBuddy(p.data.viewer);
+              if (b) {
+                b.bubble = String(p.data.text || "").slice(0, 48);
+                b.bubbleUntil = performance.now() + 4500;
+                jump(b, 0.7);
+              }
+            } else if (p.type === "Gift") {
+              const b = touchBuddy(p.data.viewer);
+              if (b) {
+                b.bubble = "Gift: " + p.data.gift_name + " x" + p.data.repeat_count;
+                b.bubbleUntil = performance.now() + 5500;
+                jump(b, 1.3 * cfg.gift_reaction_intensity);
+              }
+            } else if (p.type === "Follow" || p.type === "Join") {
+              const b = touchBuddy(p.data.viewer);
+              jump(b, 0.9);
+            } else if (p.type === "GoalUpdate" && p.data.completed) {
+              celebrateAll();
+            }
+          } catch (_) {}
+        };
+        ws.onclose = () => setTimeout(connectWs, 1500);
+      }
+
+      let lastFrame = performance.now();
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastFrame) / 1000);
+        lastFrame = now;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const groundY = canvas.height - 28;
+        const r = 18 * cfg.avatar_scale;
+        const idleMs = cfg.idle_timeout_sec * 1000;
+
+        for (const [id, b] of buddies.entries()) {
+          if (now - b.lastActive > idleMs) {
+            buddies.delete(id);
+            continue;
+          }
+          b.x += b.vx * dt;
+          if (b.x < r + 20) { b.x = r + 20; b.vx = Math.abs(b.vx); }
+          if (b.x > canvas.width - r - 20) { b.x = canvas.width - r - 20; b.vx = -Math.abs(b.vx); }
+
+          if (b.yOffset > 0 || b.vy > 0) {
+            b.yOffset += b.vy * dt;
+            b.vy -= 720 * dt;
+            if (b.yOffset < 0) { b.yOffset = 0; b.vy = 0; }
+          }
+
+          const cy = groundY - r - b.yOffset;
+          // Body circle
+          ctx.fillStyle = b.color;
+          ctx.beginPath();
+          ctx.arc(b.x, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = "#0f172a";
+          ctx.stroke();
+
+          // Eyes
+          ctx.fillStyle = "#0f172a";
+          const eyeDir = b.vx >= 0 ? 3 : -3;
+          ctx.beginPath();
+          ctx.arc(b.x - 4 + eyeDir, cy - 3, 2.5 * cfg.avatar_scale, 0, Math.PI * 2);
+          ctx.arc(b.x + 4 + eyeDir, cy - 3, 2.5 * cfg.avatar_scale, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Nameplate
+          ctx.font = "600 " + Math.round(12 * cfg.avatar_scale) + "px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+          const w = ctx.measureText(b.name).width + 10;
+          ctx.fillRect(b.x - w / 2, groundY + 4, w, 18);
+          ctx.fillStyle = "#f8fafc";
+          ctx.fillText(b.name, b.x, groundY + 17);
+
+          // Speech bubble
+          if (b.bubble && now < b.bubbleUntil) {
+            ctx.font = "600 13px system-ui, sans-serif";
+            const bw = ctx.measureText(b.bubble).width + 16;
+            const bx = Math.max(8, Math.min(canvas.width - bw - 8, b.x - bw / 2));
+            const by = cy - r - 34;
+            ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+            ctx.fillRect(bx, by, bw, 24);
+            ctx.strokeStyle = b.color;
+            ctx.strokeRect(bx, by, bw, 24);
+            ctx.fillStyle = "#f8fafc";
+            ctx.fillText(b.bubble, bx + bw / 2, by + 16);
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+
+      loadConfig();
+      setInterval(loadConfig, 4000);
+      connectWs();
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
