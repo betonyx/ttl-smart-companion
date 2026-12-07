@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TTL Browser Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 12px;
+      width: 280px;
+      background: #14161a;
+      color: #e6e8ec;
+      font-size: 13px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 10px;
+      font-weight: 600;
+    }
+    .badge.ok { background: #163a24; color: #4ade80; }
+    .badge.off { background: #3b1c1c; color: #f87171; }
+    label {
+      display: block;
+      margin: 8px 0 4px;
+      color: #9ca3af;
+      font-size: 11px;
+    }
+    input[type="number"], input[type="password"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border: 1px solid #2d323b;
+      border-radius: 4px;
+      background: #1d2128;
+      color: #e6e8ec;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .row label {
+      margin: 0;
+      color: #e6e8ec;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button {
+      margin-top: 12px;
+      width: 100%;
+      padding: 7px 10px;
+      border: 0;
+      border-radius: 4px;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    .hint {
+      margin-top: 8px;
+      color: #9ca3af;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>TTL Browser Bridge</span>
+    <span id="statusBadge" class="badge off">Disconnected</span>
+  </h1>
+
+  <label for="portInput">Loopback Port (127.0.0.1)</label>
+  <input id="portInput" type="number" min="1024" max="65535" value="17846" />
+
+  <label for="tokenInput">Bridge Auth Token</label>
+  <input id="tokenInput" type="password" placeholder="Paste token from TTL Settings" autocomplete="off" />
+
+  <div class="row">
+    <input id="blockMediaToggle" type="checkbox" checked />
+    <label for="blockMediaToggle">Block video/images to save RAM</label>
+  </div>
+
+  <button id="saveBtn" type="button">Save &amp; Reconnect</button>
+  <div id="statusHint" class="hint">Open a TikTok Live tab to connect.</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "TTL Smart Companion — Browser Bridge",
-  "version": "1.0.0",
-  "description": "Low-RAM local loopback bridge for TikTok Live outbound chat & moderation.",
+  "version": "1.1.0",
+  "description": "Low-RAM local loopback bridge for TikTok Live & Live Center outbound chat & moderation.",
   "permissions": [
     "declarativeNetRequest",
     "storage"
   ],
   "host_permissions": [
     "https://www.tiktok.com/*",
+    "https://livecenter.tiktok.com/*",
     "http://127.0.0.1/*",
     "ws://127.0.0.1/*"
   ],
@@ -27,7 +28,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.tiktok.com/@*/live*"
+        "https://www.tiktok.com/@*/live*",
+        "https://livecenter.tiktok.com/*"
       ],
       "js": [
         "content.js"

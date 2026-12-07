@@ -1,13 +1,19 @@
 ﻿# TTL Smart Companion — Low-RAM Browser Bridge Launcher (Windows)
-# Usage: .\scripts\launch-browser-bridge.ps1 -Handle "@creator" [-DataDir ".\data"]
+# Usage: .\scripts\launch-browser-bridge.ps1 [-Url "https://livecenter.tiktok.com/live_monitor?apply_mode=11"] [-Handle "@creator"] [-DataDir ".\data"]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Handle,
+    [string]$Url = "https://livecenter.tiktok.com/live_monitor?apply_mode=11",
+    [string]$Handle = "",
     [string]$DataDir = ".\data"
 )
 
 $ErrorActionPreference = "Stop"
-$CleanHandle = $Handle.Trim().TrimStart("@")
+
+$TargetUrl = $Url.Trim()
+if (-not $PSBoundParameters.ContainsKey("Url") -and -not [string]::IsNullOrWhiteSpace($Handle)) {
+    $CleanHandle = $Handle.Trim().TrimStart("@")
+    $TargetUrl = "https://www.tiktok.com/@$CleanHandle/live"
+}
+
 $AbsDataDir = (Resolve-Path $DataDir -ErrorAction SilentlyContinue)
 if (-not $AbsDataDir) {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
@@ -25,19 +31,32 @@ if (-not (Test-Path $ExtDir)) {
     }
 }
 
-$Candidates = @(
-    "$env:ProgramFiles(x86)\Microsoft\Edge\Application\msedge.exe",
-    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-    "$env:LocalAppData\Google\Chrome\Application\chrome.exe"
+$Roots = @(
+    ${env:ProgramFiles},
+    ${env:ProgramFiles(x86)},
+    ${env:LocalAppData}
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+$RelativeBrowsers = @(
+    "BraveSoftware\Brave-Browser\Application\brave.exe",
+    "Microsoft\Edge\Application\msedge.exe",
+    "Google\Chrome\Application\chrome.exe"
 )
+
+$Candidates = @()
+foreach ($rel in $RelativeBrowsers) {
+    foreach ($root in $Roots) {
+        $Candidates += (Join-Path $root $rel)
+    }
+}
+
 $Browser = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $Browser) {
-    throw "Neither Microsoft Edge nor Google Chrome was found."
+    throw "No supported Chromium browser (Brave, Microsoft Edge, or Google Chrome) was found."
 }
 
 $Args = @(
-    "--app=https://www.tiktok.com/@$CleanHandle/live",
+    "--app=$TargetUrl",
     "--user-data-dir=$ProfileDir",
     "--load-extension=$ExtDir",
     "--disable-extensions-except=$ExtDir"

@@ -1,18 +1,19 @@
-locale = "zh-TW"
+locale = "es-MX"
 active_layout = "desktop_moderation"
 overlay_port = 17845
+bridge_port = 17846
 signer_mode = "python_bridge"
 signer_url = "https://api.eulerstream.com"
-last_room_handle = "@alexisvalmed"
+last_room_handle = "@tripaseca_go"
 custom_commands = []
-auth_enabled = false
+auth_enabled = true
 auth_backend = "os_keyring"
 obs_host = "127.0.0.1"
 obs_port = 4455
 obs_auto_connect = false
 tts_default_voice = "en_US-lessac-medium"
 active_profile = "desktop_moderation"
-enabled_addons = ["ja-zh-locales"]
+enabled_addons = []
 vr_hud_mode = false
 
 [crm_auto_tags]

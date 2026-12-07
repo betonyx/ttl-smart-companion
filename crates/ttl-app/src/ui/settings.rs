@@ -1,5 +1,7 @@
 //! Settings modal window (TikTok connection mode, Browser Bridge, and optional auth).
 
+use std::path::PathBuf;
+
 use egui::RichText;
 use ttl_protocol::{AuthBackend, CoreCommand, TikTokSignerMode};
 use ttl_storage::{
@@ -9,6 +11,83 @@ use zeroize::Zeroize;
 
 use crate::app::TtlApp;
 use crate::theme;
+
+const DEFAULT_BRIDGE_LAUNCH_URL: &str =
+    "https://livecenter.tiktok.com/live_monitor?apply_mode=11";
+
+#[cfg(any(windows, test))]
+const WINDOWS_BROWSER_RELATIVE_PATHS: &[&str] = &[
+    r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"Microsoft\Edge\Application\msedge.exe",
+    r"Google\Chrome\Application\chrome.exe",
+];
+
+#[cfg(any(windows, test))]
+fn detect_windows_browser_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    for rel in WINDOWS_BROWSER_RELATIVE_PATHS {
+        for root in roots {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn format_browser_command_token(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    if raw.contains(' ') {
+        format!("\"{raw}\"")
+    } else {
+        raw
+    }
+}
+
+fn detect_chromium_browser() -> String {
+    #[cfg(windows)]
+    {
+        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if let Some(found) = detect_windows_browser_in_roots(&roots) {
+            return format_browser_command_token(&found);
+        }
+        "msedge".to_owned()
+    }
+
+    #[cfg(not(windows))]
+    {
+        let candidates = [
+            "brave-browser",
+            "brave",
+            "microsoft-edge",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+        ];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for bin in candidates {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join(bin);
+                    if candidate.is_file() {
+                        return bin.to_owned();
+                    }
+                }
+            }
+        }
+        "chromium".to_owned()
+    }
+}
+
+fn build_bridge_launch_command(browser_bin: &str) -> String {
+    format!(
+        "{browser_bin} --app={DEFAULT_BRIDGE_LAUNCH_URL} --user-data-dir=./data/browser_bot --load-extension=./data/addons/browser-bridge-ext"
+    )
+}
 
 impl TtlApp {
     pub(crate) fn render_settings_window(&mut self, ctx: &egui::Context) {
@@ -278,20 +357,8 @@ impl TtlApp {
                         .button(self.i18n.t("settings.bridge.copy_launch"))
                         .clicked()
                     {
-                        let clean_handle = self.room_handle_input.trim().trim_start_matches('@');
-                        let handle = if clean_handle.is_empty() {
-                            "creator"
-                        } else {
-                            clean_handle
-                        };
-                        let browser_bin = if cfg!(windows) {
-                            "msedge"
-                        } else {
-                            "chromium"
-                        };
-                        let cmd = format!(
-                            "{browser_bin} --app=https://www.tiktok.com/@{handle}/live --user-data-dir=./data/browser_bot --load-extension=./data/addons/browser-bridge-ext"
-                        );
+                        let browser_bin = detect_chromium_browser();
+                        let cmd = build_bridge_launch_command(&browser_bin);
                         ctx.copy_text(cmd);
                         self.status_toast =
                             Some(self.i18n.t("settings.bridge.launch_copied").to_owned());
@@ -490,5 +557,51 @@ impl TtlApp {
         }
         self.show_settings_window = open;
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_brave_edge_and_chrome_across_roots_in_priority_order() {
+        let dir = tempfile::tempdir().ok();
+        let Some(dir) = dir else {
+            panic!("failed to create tempdir");
+        };
+        let pf = dir.path().join("ProgramFiles");
+        let pf86 = dir.path().join("ProgramFilesX86");
+        let local = dir.path().join("LocalAppData");
+
+        let chrome = local.join(r"Google\Chrome\Application\chrome.exe");
+        if let Some(parent) = chrome.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&chrome, b"");
+        let roots = vec![pf.clone(), pf86.clone(), local];
+        assert_eq!(detect_windows_browser_in_roots(&roots), Some(chrome));
+
+        let edge = pf86.join(r"Microsoft\Edge\Application\msedge.exe");
+        if let Some(parent) = edge.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&edge, b"");
+        assert_eq!(detect_windows_browser_in_roots(&roots), Some(edge));
+
+        let brave = pf.join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+        if let Some(parent) = brave.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&brave, b"");
+        assert_eq!(detect_windows_browser_in_roots(&roots), Some(brave));
+    }
+
+    #[test]
+    fn launch_command_defaults_to_live_center_monitor() {
+        let cmd = build_bridge_launch_command(
+            "\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\"",
+        );
+        assert!(cmd.contains("--app=https://livecenter.tiktok.com/live_monitor?apply_mode=11"));
+        assert!(cmd.contains("--load-extension=./data/addons/browser-bridge-ext"));
+    }
 }
