@@ -144,6 +144,18 @@ impl DataPaths {
         self.root.join("addons")
     }
 
+    /// Path to `./data/scripts/` (optional helper scripts such as `tiktok_bridge.py`).
+    #[must_use]
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.root.join("scripts")
+    }
+
+    /// Path to the bundled optional Python bridge script (`./data/scripts/tiktok_bridge.py`).
+    #[must_use]
+    pub fn python_bridge_script(&self) -> PathBuf {
+        self.scripts_dir().join("tiktok_bridge.py")
+    }
+
     /// Path to `./data/vault/`.
     #[must_use]
     pub fn vault_dir(&self) -> PathBuf {

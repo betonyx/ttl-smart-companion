@@ -4900,6 +4900,7 @@ dependencies = [
  "tracing",
  "ttl-protocol",
  "url",
+ "uuid",
  "zeroize",
 ]
 

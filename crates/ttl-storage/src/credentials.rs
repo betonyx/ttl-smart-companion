@@ -53,11 +53,50 @@ pub struct TikTokCredentials {
 
 impl TikTokCredentials {
     /// Constructs a new credential pair after trimming surrounding whitespace.
+    ///
+    /// Supports both plain `sessionid` + separate `tt_target_idc` and the combined
+    /// `sessionid|tt-target-idc` format (matching `TikTokLive` v7 `set_session(sid, idc)`).
+    /// When `session_id` contains `|`, it is split on the first `|`; an explicitly provided
+    /// non-empty `tt_target_idc` takes precedence over the embedded suffix.
     #[must_use]
     pub fn new(session_id: impl Into<String>, tt_target_idc: impl Into<String>) -> Self {
+        let raw_sid = session_id.into();
+        let raw_idc = tt_target_idc.into();
+        let explicit_idc = raw_idc.trim();
+
+        let (parsed_sid, parsed_idc) = if let Some((sid_part, idc_part)) = raw_sid.split_once('|') {
+            let sid = sid_part.trim().to_owned();
+            let idc = if !explicit_idc.is_empty() {
+                explicit_idc.to_owned()
+            } else {
+                idc_part.trim().to_owned()
+            };
+            (sid, idc)
+        } else {
+            (raw_sid.trim().to_owned(), explicit_idc.to_owned())
+        };
+
         Self {
-            session_id: session_id.into().trim().to_owned(),
-            tt_target_idc: tt_target_idc.into().trim().to_owned(),
+            session_id: parsed_sid,
+            tt_target_idc: parsed_idc,
+        }
+    }
+
+    /// Parses a single input string that may be either plain `sessionid` or
+    /// combined `sessionid|tt-target-idc`.
+    #[must_use]
+    pub fn parse_combined(raw: &str) -> Self {
+        Self::new(raw, "")
+    }
+
+    /// Formats credentials as `sessionid|tt-target-idc` when `tt_target_idc` is non-empty,
+    /// or plain `sessionid` otherwise, wrapped in [`Zeroizing`] for automatic memory scrubbing.
+    #[must_use]
+    pub fn to_combined_zeroizing(&self) -> Zeroizing<String> {
+        if self.tt_target_idc.is_empty() {
+            Zeroizing::new(self.session_id.clone())
+        } else {
+            Zeroizing::new(format!("{}|{}", self.session_id, self.tt_target_idc))
         }
     }
 
@@ -806,5 +845,31 @@ mod tests {
         api_key.zeroize();
         assert!(api_key.is_empty());
         assert_eq!(format!("{api_key:?}"), "SignerApiKey(\"<empty>\")");
+    }
+
+    #[test]
+    fn parses_combined_session_id_and_tt_target_idc_format() {
+        let combined = TikTokCredentials::new("  sess_v7_token | useast2a  ", "");
+        assert_eq!(combined.session_id, "sess_v7_token");
+        assert_eq!(combined.tt_target_idc, "useast2a");
+        assert_eq!(
+            combined.to_combined_zeroizing().as_str(),
+            "sess_v7_token|useast2a"
+        );
+
+        let via_helper = TikTokCredentials::parse_combined("sess_helper|eu_west");
+        assert_eq!(via_helper.session_id, "sess_helper");
+        assert_eq!(via_helper.tt_target_idc, "eu_west");
+
+        // Plain sessionid remains 100% backward-compatible.
+        let plain = TikTokCredentials::new("sess_plain_only", "");
+        assert_eq!(plain.session_id, "sess_plain_only");
+        assert!(plain.tt_target_idc.is_empty());
+        assert_eq!(plain.to_combined_zeroizing().as_str(), "sess_plain_only");
+
+        // Explicit tt_target_idc overrides embedded suffix when both are provided.
+        let explicit = TikTokCredentials::new("sess_override|old_idc", "new_idc");
+        assert_eq!(explicit.session_id, "sess_override");
+        assert_eq!(explicit.tt_target_idc, "new_idc");
     }
 }

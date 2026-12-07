@@ -12,6 +12,7 @@ pub mod backoff;
 pub mod circuit_breaker;
 pub mod error;
 pub mod proto;
+pub mod python_bridge;
 pub mod rate_limiter;
 pub mod session;
 pub mod signer;
@@ -35,6 +36,11 @@ pub use proto::{
     WebcastGoalUpdateMessage, WebcastLikeMessage, WebcastMemberMessage, WebcastMessage,
     WebcastPollMessage, WebcastPollOption, WebcastResponse, WebcastRoomUserSeqMessage,
     WebcastSocialMessage, WebcastUser, build_heartbeat_frame, decode_push_frame,
+};
+pub use python_bridge::{
+    BridgeParseError, ENV_BRIDGE_API_KEY, ENV_BRIDGE_SESSION_ID, ENV_BRIDGE_USERNAME,
+    MAX_BRIDGE_LINE_BYTES, PYTHON_BRIDGE_MISSING_DEPS_CODE, ParsedBridgeLine, PythonBridgeConfig,
+    parse_bridge_ndjson_line, run_python_bridge_loop, translate_bridge_line_to_envelope,
 };
 pub use rate_limiter::{ActionClass, EnqueueOutcome, OutboundRateLimiter};
 pub use session::{Authenticated, IngestConfig, IngestSession, ReadOnly};

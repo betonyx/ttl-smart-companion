@@ -38,7 +38,8 @@ use ttl_storage::{
 };
 use ttl_tiktok::{
     ActionDispatcher, AuthSessionCookies, CustomSignerProvider, DirectLocalProvider,
-    EulerStreamProvider, HttpActionTransport, IngestConfig, IngestSession, SignatureProvider,
+    EulerStreamProvider, HttpActionTransport, IngestConfig, IngestSession, PythonBridgeConfig,
+    SignatureProvider,
 };
 use zeroize::Zeroizing;
 
@@ -1060,54 +1061,104 @@ async fn run_command_router(
                             guard.active_room_handle = Some(room_handle.clone());
                         }
 
-                        let signer: Arc<dyn SignatureProvider> = ctx
-                            .custom_signer
-                            .clone()
-                            .unwrap_or_else(|| {
-                                let api_key = ctx
-                                    .signer_api_key
-                                    .as_ref()
-                                    .filter(|k| !k.is_empty())
-                                    .map(|k| Zeroizing::new(k.as_str().to_owned()));
-                                match ctx.signer_mode {
-                                    TikTokSignerMode::DirectLocal => {
-                                        let cookies = active_tiktok_creds.as_ref().map(|c| {
-                                            AuthSessionCookies::new(
-                                                c.session_id.clone(),
-                                                c.tt_target_idc.clone(),
-                                            )
-                                        });
-                                        Arc::new(DirectLocalProvider::new(cookies))
-                                    }
-                                    TikTokSignerMode::EulerStream => {
-                                        Arc::new(EulerStreamProvider::new(
-                                            ctx.signer_url.clone(),
-                                            api_key,
-                                        ))
-                                    }
-                                    TikTokSignerMode::CustomSigner => {
-                                        Arc::new(CustomSignerProvider::new(
-                                            ctx.signer_url.clone(),
-                                            api_key,
-                                        ))
-                                    }
-                                }
-                            });
                         let ev_tx = ingest_tx.clone();
                         let st_tx = state_tx.clone();
-                        if let Some(dispatcher) = &active_dispatcher {
-                            let session = IngestSession::new_authenticated(
-                                ctx.ingest_config.clone(),
-                                Arc::clone(dispatcher),
-                            );
-                            child_tasks.spawn(async move {
-                                session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
-                            });
+                        let api_key = ctx
+                            .signer_api_key
+                            .as_ref()
+                            .filter(|k| !k.is_empty())
+                            .map(|k| Zeroizing::new(k.as_str().to_owned()));
+
+                        if ctx.custom_signer.is_none()
+                            && ctx.signer_mode == TikTokSignerMode::PythonBridge
+                        {
+                            let script_path = resolve_python_bridge_script(&ctx.paths);
+                            let bridge_config = PythonBridgeConfig {
+                                script_path,
+                                python_executable: None,
+                                session_id: active_tiktok_creds
+                                    .as_ref()
+                                    .filter(|c| !c.is_empty())
+                                    .map(TikTokCredentials::to_combined_zeroizing),
+                                api_key,
+                            };
+                            if let Some(dispatcher) = &active_dispatcher {
+                                let session = IngestSession::new_authenticated(
+                                    ctx.ingest_config.clone(),
+                                    Arc::clone(dispatcher),
+                                );
+                                child_tasks.spawn(async move {
+                                    session
+                                        .run_python_bridge(
+                                            room_handle,
+                                            bridge_config,
+                                            ev_tx,
+                                            st_tx,
+                                            ingest_cancel,
+                                        )
+                                        .await;
+                                });
+                            } else {
+                                let session = IngestSession::new_read_only(ctx.ingest_config.clone());
+                                child_tasks.spawn(async move {
+                                    session
+                                        .run_python_bridge(
+                                            room_handle,
+                                            bridge_config,
+                                            ev_tx,
+                                            st_tx,
+                                            ingest_cancel,
+                                        )
+                                        .await;
+                                });
+                            }
                         } else {
-                            let session = IngestSession::new_read_only(ctx.ingest_config.clone());
-                            child_tasks.spawn(async move {
-                                session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
-                            });
+                            let signer: Arc<dyn SignatureProvider> = ctx
+                                .custom_signer
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    let cookies = active_tiktok_creds.as_ref().map(|c| {
+                                        AuthSessionCookies::new(
+                                            c.session_id.clone(),
+                                            c.tt_target_idc.clone(),
+                                        )
+                                    });
+                                    match ctx.signer_mode {
+                                        TikTokSignerMode::DirectLocal => {
+                                            Arc::new(DirectLocalProvider::new(cookies))
+                                        }
+                                        TikTokSignerMode::EulerStream => Arc::new(
+                                            EulerStreamProvider::new(
+                                                ctx.signer_url.clone(),
+                                                api_key,
+                                            )
+                                            .with_session_cookies(cookies),
+                                        ),
+                                        TikTokSignerMode::CustomSigner => {
+                                            Arc::new(CustomSignerProvider::new(
+                                                ctx.signer_url.clone(),
+                                                api_key,
+                                            ))
+                                        }
+                                        TikTokSignerMode::PythonBridge => {
+                                            unreachable!("handled by PythonBridge branch above")
+                                        }
+                                    }
+                                });
+                            if let Some(dispatcher) = &active_dispatcher {
+                                let session = IngestSession::new_authenticated(
+                                    ctx.ingest_config.clone(),
+                                    Arc::clone(dispatcher),
+                                );
+                                child_tasks.spawn(async move {
+                                    session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
+                                });
+                            } else {
+                                let session = IngestSession::new_read_only(ctx.ingest_config.clone());
+                                child_tasks.spawn(async move {
+                                    session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
+                                });
+                            }
                         }
                     }
                     CoreCommand::DisconnectTikTok => {
@@ -1900,6 +1951,28 @@ async fn dispatch_rule_actions(
     }
 }
 
+/// Resolves the path to `tiktok_bridge.py` in portable `./data/scripts/`,
+/// next to the executable, or in a development checkout's `./scripts/` directory.
+fn resolve_python_bridge_script(paths: &DataPaths) -> PathBuf {
+    let data_script = paths.python_bridge_script();
+    if data_script.is_file() {
+        return data_script;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let sibling = exe_dir.join("scripts").join("tiktok_bridge.py");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    let dev_script = PathBuf::from("scripts").join("tiktok_bridge.py");
+    if dev_script.is_file() {
+        return dev_script;
+    }
+    data_script
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -2086,21 +2159,22 @@ mod tests {
             TikTokSignerMode::DirectLocal
         );
 
-        // Spawn a mock EulerStream HTTP server that responds to /webcast/room_info with 401
-        // so we can deterministically verify that ConnectTikTok hits EulerStream (not DirectLocal)
-        // with the stored API key and logs `[TIKTOK_SIGNING] ... via EulerStream`.
+        // Spawn a local mock CustomSigner HTTP server (loopback endpoints skip TikTok web
+        // pre-resolution so this test stays 100% deterministic and offline) that responds with
+        // HTTP 404 so we can verify ConnectTikTok hits the new provider immediately with the
+        // stored API key and logs `[TIKTOK_SIGNING] ... via CustomSigner`.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let euler_addr = listener.local_addr().unwrap();
-        let euler_url = format!("http://{euler_addr}");
+        let signer_addr = listener.local_addr().unwrap();
+        let signer_url = format!("http://{signer_addr}/sign");
 
-        let mock_euler = tokio::spawn(async move {
+        let mock_signer = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let n = socket.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let body = br#"{"code":401,"message":"Invalid test key"}"#;
+            let body = br#"{"code":404,"message":"Route /sign DNE"}"#;
             let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             socket.write_all(resp.as_bytes()).await.unwrap();
@@ -2109,30 +2183,30 @@ mod tests {
             req
         });
 
-        // Switch provider dynamically from DirectLocal -> EulerStream without restarting kernel.
+        // Switch provider dynamically from DirectLocal -> CustomSigner without restarting kernel.
         handle
-            .try_set_signer_api_key(Some(SignerApiKey::new("dynamic_euler_key_99".to_owned())))
+            .try_set_signer_api_key(Some(SignerApiKey::new("dynamic_signer_key_99".to_owned())))
             .unwrap();
         handle
             .send_command(CoreCommand::UpdateSignerSettings {
-                mode: TikTokSignerMode::EulerStream,
-                signer_url: euler_url.clone(),
+                mode: TikTokSignerMode::CustomSigner,
+                signer_url: signer_url.clone(),
             })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
 
         let snap = handle.status_snapshot();
-        assert_eq!(snap.signer_mode, TikTokSignerMode::EulerStream);
-        assert_eq!(snap.signer_url, euler_url);
+        assert_eq!(snap.signer_mode, TikTokSignerMode::CustomSigner);
+        assert_eq!(snap.signer_url, signer_url);
         assert!(snap.has_signer_api_key);
 
         // Verify atomic persistence to ./data/config.toml (and zero API key leakage).
         let persisted: AppConfig = load_or_default_toml(&paths.config_path()).unwrap();
-        assert_eq!(persisted.signer_mode, TikTokSignerMode::EulerStream);
-        assert_eq!(persisted.signer_url, euler_url);
+        assert_eq!(persisted.signer_mode, TikTokSignerMode::CustomSigner);
+        assert_eq!(persisted.signer_url, signer_url);
         let raw_toml = std::fs::read_to_string(paths.config_path()).unwrap();
-        assert!(!raw_toml.contains("dynamic_euler_key_99"));
+        assert!(!raw_toml.contains("dynamic_signer_key_99"));
 
         // Connect immediately without restarting kernel.
         handle
@@ -2142,44 +2216,44 @@ mod tests {
             .await
             .unwrap();
 
-        let captured_req = tokio::time::timeout(Duration::from_secs(5), mock_euler)
+        let captured_req = tokio::time::timeout(Duration::from_secs(5), mock_signer)
             .await
-            .expect("EulerStream mock server should be hit on next Connect")
+            .expect("CustomSigner mock server should be hit on next Connect")
             .unwrap();
         assert!(
-            captured_req.starts_with("GET /webcast/room_info?unique_id=g4p_ HTTP/1.1"),
+            captured_req.starts_with("GET /sign?") && captured_req.contains("unique_id=g4p_"),
             "unexpected request: {captured_req}"
         );
         assert!(
             captured_req
                 .to_ascii_lowercase()
-                .contains("x-api-key: dynamic_euler_key_99"),
+                .contains("x-api-key: dynamic_signer_key_99"),
             "expected API key header in request"
         );
 
-        // Verify Event Bus emitted [TIKTOK_SIGNING] mentioning EulerStream and [TIKTOK_SIGNER_HTTP_ERROR].
-        let mut saw_signing_euler = false;
+        // Verify Event Bus emitted [TIKTOK_SIGNING] mentioning CustomSigner and [TIKTOK_SIGNER_HTTP_ERROR].
+        let mut saw_signing_custom = false;
         let mut saw_http_error = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline && !(saw_signing_euler && saw_http_error) {
+        while tokio::time::Instant::now() < deadline && !(saw_signing_custom && saw_http_error) {
             if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), bus_rx.recv()).await
                 && let CoreEvent::SystemHealth(health) = &env.payload
             {
-                if health.code == "TIKTOK_SIGNING" && health.message.contains("via EulerStream") {
-                    saw_signing_euler = true;
+                if health.code == "TIKTOK_SIGNING" && health.message.contains("via CustomSigner") {
+                    saw_signing_custom = true;
                 }
-                if health.code == "TIKTOK_SIGNER_HTTP_ERROR" && health.message.contains("401") {
+                if health.code == "TIKTOK_SIGNER_HTTP_ERROR" && health.message.contains("404") {
                     saw_http_error = true;
                 }
             }
         }
         assert!(
-            saw_signing_euler,
-            "expected TIKTOK_SIGNING health event to include 'via EulerStream'"
+            saw_signing_custom,
+            "expected TIKTOK_SIGNING health event to include 'via CustomSigner'"
         );
         assert!(
             saw_http_error,
-            "expected TIKTOK_SIGNER_HTTP_ERROR health event with HTTP 401"
+            "expected TIKTOK_SIGNER_HTTP_ERROR health event with HTTP 404"
         );
 
         kernel.shutdown().await;

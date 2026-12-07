@@ -53,6 +53,11 @@ try {
     Copy-Item "addons\ja-zh-locales\manifest.json" (Join-Path $LocaleDst "manifest.json")
     Copy-Item -Recurse "addons\ja-zh-locales\locales" (Join-Path $LocaleDst "locales")
 
+    # Optional Python bridge script (./data/scripts/tiktok_bridge.py)
+    $ScriptsOut = Join-Path $StageDir "data\scripts"
+    New-Item -ItemType Directory -Path $ScriptsOut | Out-Null
+    Copy-Item "scripts\tiktok_bridge.py" (Join-Path $ScriptsOut "tiktok_bridge.py")
+
     # Archive & SHA-256 checksum
     $ZipPath = Join-Path $DistRoot "$StageName.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

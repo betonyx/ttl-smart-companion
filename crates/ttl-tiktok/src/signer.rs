@@ -2,9 +2,10 @@
 //!
 //! 1. [`DirectLocalProvider`] — 100% independent local mode (TikTok web room resolution
 //!    + direct `webcast/im/fetch` Protobuf -> `wss://` handshake, zero third-party SaaS).
-//! 2. [`EulerStreamProvider`] — Current 2026 EulerStream API
-//!    (`GET https://api.eulerstream.com/webcast/rooms/{room_id}/connect?client_enter=true`
-//!    with `x-api-key` header and `x-set-tt-cookie` forwarding).
+//! 2. [`EulerStreamProvider`] — Current `TikTokLive` v7 EulerStream contract:
+//!    resolves `room_id` via TikTok's `/api-live/user/room/` JSON API, then calls
+//!    `GET https://api.eulerstream.com/webcast/fetch?client=ttlive-python&room_id={room_id}&unique_id={handle}&platform=web&client_enter=true`
+//!    with optional `x-api-key` header and `x-set-tt-cookie` / `Set-Cookie` forwarding.
 //! 3. [`CustomSignerProvider`] — Self-hosted / custom signer URLs supporting both
 //!    binary Protobuf `WebcastResponse` and JSON responses with optional `x-api-key`.
 //! 4. [`MockSignatureProvider`] — Deterministic offline provider for automated tests.
@@ -914,19 +915,21 @@ impl SignatureProvider for DirectLocalProvider {
     }
 }
 
-/// First-class provider for EulerStream's 2026 API (`https://api.eulerstream.com`).
+/// First-class provider for EulerStream's `TikTokLive` v7 API (`https://api.eulerstream.com`).
 ///
-/// Resolves `room_id` and obtains signed WebSocket parameters **exclusively** through
-/// EulerStream's API (never pre-fetching `tiktok.com` from the user's IP):
-/// 1. Calls `GET {base}/webcast/room_info?unique_id={handle}` with `x-api-key` header.
-/// 2. Calls `GET {base}/webcast/rooms/{room_id}/connect?client_enter=true` with
-///    `x-api-key` header (stored in `Zeroizing<String>`).
+/// 1. Resolves numeric `room_id` via TikTok's `/api-live/user/room/` JSON endpoint
+///    (bypassing `SlardarWAF` HTML blocks, with `/@{handle}/live` fallback).
+///    Returns [`SignerError::RoomOffline`] when `data.liveRoom.status == 4`.
+/// 2. Calls `GET {base}/webcast/fetch?client=ttlive-python&room_id={room_id}&unique_id={handle}&user_agent=...&platform=web&client_enter=true`
+///    with optional `x-api-key` header (stored in `Zeroizing<String>`).
 /// 3. Parses the returned `WebcastResponse` Protobuf (or JSON payload) and forwards
 ///    `x-set-tt-cookie` / `Set-Cookie` headers to the WebSocket handshake.
 #[derive(Clone)]
 pub struct EulerStreamProvider {
     base_url: String,
+    tiktok_web_base_url: String,
     api_key: Option<Zeroizing<String>>,
+    session_cookies: Option<AuthSessionCookies>,
     client: reqwest::Client,
 }
 
@@ -934,6 +937,7 @@ impl fmt::Debug for EulerStreamProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EulerStreamProvider")
             .field("base_url", &self.base_url)
+            .field("tiktok_web_base_url", &self.tiktok_web_base_url)
             .field(
                 "api_key",
                 if self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
@@ -942,21 +946,39 @@ impl fmt::Debug for EulerStreamProvider {
                     &"<none>"
                 },
             )
+            .field("session_cookies", &self.session_cookies)
             .finish_non_exhaustive()
     }
 }
 
 impl EulerStreamProvider {
-    /// Creates a new EulerStream 2026 API provider targeting `base_url`
+    /// Creates a new EulerStream `TikTokLive` v7 API provider targeting `base_url`
     /// (automatically normalizing empty or legacy `/webcast/fetch` URLs).
     #[must_use]
     pub fn new(base_url: impl Into<String>, api_key: Option<Zeroizing<String>>) -> Self {
         let normalized_base = normalize_eulerstream_base_url(&base_url.into());
         Self {
             base_url: normalized_base,
+            tiktok_web_base_url: DEFAULT_TIKTOK_WEB_BASE.to_owned(),
             api_key,
+            session_cookies: None,
             client: build_http_client(),
         }
+    }
+
+    /// Overrides the TikTok web base URL used for `/api-live/user/room/` resolution
+    /// (for deterministic offline tests).
+    #[must_use]
+    pub fn with_tiktok_web_base_url(mut self, tiktok_web_base_url: impl Into<String>) -> Self {
+        self.tiktok_web_base_url = tiktok_web_base_url.into();
+        self
+    }
+
+    /// Attaches optional local TikTok session cookies for `/api-live/user/room/` resolution.
+    #[must_use]
+    pub fn with_session_cookies(mut self, session_cookies: Option<AuthSessionCookies>) -> Self {
+        self.session_cookies = session_cookies;
+        self
     }
 
     /// Returns the normalized EulerStream API base URL.
@@ -972,58 +994,74 @@ impl EulerStreamProvider {
             .filter(|k| !k.is_empty())
     }
 
-    async fn resolve_room_id_via_eulerstream(
+    fn seed_cookies(&self) -> BTreeMap<String, String> {
+        let mut cookies = BTreeMap::new();
+        if let Some(auth) = &self.session_cookies {
+            let sid = auth.session_id.trim();
+            if !sid.is_empty() {
+                cookies.insert("sessionid".to_owned(), sid.to_owned());
+            }
+            let idc = auth.tt_target_idc.trim();
+            if !idc.is_empty() {
+                cookies.insert("tt-target-idc".to_owned(), idc.to_owned());
+            }
+        }
+        cookies
+    }
+
+    async fn resolve_room_id(
         &self,
         unique_id: &str,
-        cookies: &mut BTreeMap<String, String>,
-    ) -> Result<String, SignerError> {
-        let mut info_url = Url::parse(&format!("{}/webcast/room_info", self.base_url))
-            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
-        info_url.query_pairs_mut().append_pair("unique_id", unique_id);
-        let redacted = redact_url_for_log(&info_url);
+    ) -> Result<(String, BTreeMap<String, String>), SignerError> {
+        let initial_cookies = self.seed_cookies();
+        match fetch_room_from_tiktok_api_json(
+            &self.client,
+            &self.tiktok_web_base_url,
+            unique_id,
+            &initial_cookies,
+        )
+        .await
+        {
+            RoomWebResolution::Live { room_id, cookies } => Ok((room_id, cookies)),
+            RoomWebResolution::ConfirmedOffline => Err(SignerError::RoomOffline(unique_id.to_owned())),
+            json_fallback => {
+                let (json_blocked, json_cookies) = match json_fallback {
+                    RoomWebResolution::Blocked {
+                        status,
+                        reason,
+                        cookies,
+                    } => (Some((status, reason)), cookies),
+                    RoomWebResolution::Transient { cookies, .. } => (None, cookies),
+                    RoomWebResolution::Live { .. } | RoomWebResolution::ConfirmedOffline => {
+                        unreachable!()
+                    }
+                };
 
-        let mut req = self
-            .client
-            .get(info_url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(key) = self.non_empty_api_key() {
-            req = req.header("x-api-key", key);
-        }
-
-        let response = req.send().await.map_err(|err| {
-            let safe_err = err.without_url();
-            warn!(
-                endpoint = %redacted,
-                error = %safe_err,
-                "EulerStream room_info request failed"
-            );
-            SignerError::Transient(format!("request to {redacted} failed: {safe_err}"))
-        })?;
-
-        let status = response.status();
-        collect_cookies_from_headers(response.headers(), cookies);
-        let body = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(classify_eulerstream_http_error(
-                status,
-                redacted,
-                &body,
-                unique_id,
-            ));
-        }
-
-        match parse_tiktok_live_room_html(&body) {
-            ParsedWebRoom::Live { room_id } => Ok(room_id),
-            ParsedWebRoom::ConfirmedOffline => Err(SignerError::RoomOffline(unique_id.to_owned())),
-            ParsedWebRoom::Unresolved => {
-                if is_explicit_offline_payload(&body) {
-                    return Err(SignerError::RoomOffline(unique_id.to_owned()));
+                match fetch_room_from_tiktok_web(
+                    &self.client,
+                    &self.tiktok_web_base_url,
+                    unique_id,
+                    &json_cookies,
+                )
+                .await
+                {
+                    RoomWebResolution::Live { room_id, cookies } => Ok((room_id, cookies)),
+                    RoomWebResolution::ConfirmedOffline => {
+                        Err(SignerError::RoomOffline(unique_id.to_owned()))
+                    }
+                    RoomWebResolution::Blocked { status, reason, .. } => {
+                        Err(SignerError::DirectBlocked { status, reason })
+                    }
+                    RoomWebResolution::Transient { reason, .. } => {
+                        if let Some((status, block_reason)) = json_blocked {
+                            return Err(SignerError::DirectBlocked {
+                                status,
+                                reason: block_reason,
+                            });
+                        }
+                        Err(SignerError::Transient(reason))
+                    }
                 }
-                Err(SignerError::MalformedResponse(format!(
-                    "EulerStream room_info response missing room_id: {}",
-                    truncate_body_snippet(&body)
-                )))
             }
         }
     }
@@ -1083,18 +1121,20 @@ impl SignatureProvider for EulerStreamProvider {
         let _ = Url::parse(&self.base_url)
             .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
 
-        // Step 1: Resolve numeric room_id exclusively via EulerStream (never touch tiktok.com).
-        let mut cookies = BTreeMap::new();
-        let room_id = self
-            .resolve_room_id_via_eulerstream(&unique_id, &mut cookies)
-            .await?;
+        // Step 1: Resolve numeric room_id via TikTok's /api-live/user/room/ JSON API
+        // (never calling the nonexistent /webcast/room_info EulerStream route).
+        let (room_id, mut cookies) = self.resolve_room_id(&unique_id).await?;
 
-        // Step 2: Call GET {base}/webcast/rooms/{room_id}/connect?client_enter=true
-        let mut connect_url =
-            Url::parse(&format!("{}/webcast/rooms/{room_id}/connect", self.base_url))
-                .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
+        // Step 2: Call EulerStream TikTokLive v7 GET {base}/webcast/fetch
+        let mut fetch_url = Url::parse(&format!("{}/webcast/fetch", self.base_url))
+            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
         {
-            let mut pairs = connect_url.query_pairs_mut();
+            let mut pairs = fetch_url.query_pairs_mut();
+            pairs.append_pair("client", "ttlive-python");
+            pairs.append_pair("room_id", &room_id);
+            pairs.append_pair("unique_id", &unique_id);
+            pairs.append_pair("user_agent", DEFAULT_BROWSER_USER_AGENT);
+            pairs.append_pair("platform", "web");
             pairs.append_pair("client_enter", "true");
             if let Some(cur) = cursor
                 && !cur.is_empty()
@@ -1102,14 +1142,11 @@ impl SignatureProvider for EulerStreamProvider {
                 pairs.append_pair("cursor", cur);
             }
         }
-        let redacted_url = redact_url_for_log(&connect_url);
+        let redacted_url = redact_url_for_log(&fetch_url);
 
-        let mut req = self.client.get(connect_url);
+        let mut req = self.client.get(fetch_url);
         if let Some(key) = self.non_empty_api_key() {
             req = req.header("x-api-key", key);
-        }
-        if let Some(cookie_header) = format_cookie_header(&cookies) {
-            req = req.header(reqwest::header::COOKIE, cookie_header);
         }
 
         let response = req.send().await.map_err(|err| {
@@ -1117,7 +1154,7 @@ impl SignatureProvider for EulerStreamProvider {
             warn!(
                 endpoint = %redacted_url,
                 error = %safe_err,
-                "EulerStream connect request failed"
+                "EulerStream webcast/fetch request failed"
             );
             SignerError::Transient(format!("request to {redacted_url} failed: {safe_err}"))
         })?;
@@ -2302,20 +2339,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eulerstream_provider_resolves_room_and_signs_exclusively_via_eulerstream() {
-        let room_info_json =
-            br#"{"data":{"room_info":{"id":"7449876543210987654","is_live":true}}}"#.to_vec();
+    async fn eulerstream_provider_resolves_api_live_room_and_calls_webcast_fetch_without_room_info() {
+        let api_json =
+            br#"{"data":{"user":{"roomId":"7449876543210987654"},"liveRoom":{"status":2}},"statusCode":0}"#
+                .to_vec();
+        let (web_base, web_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: application/json\r\nSet-Cookie: ttwid=web_ttwid_1; Path=/\r\n",
+            api_json,
+        )
+        .await;
 
         let mut route_params = BTreeMap::new();
         route_params.insert("room_id".to_owned(), "7449876543210987654".to_owned());
-        route_params.insert("wrss".to_owned(), "euler_sig_2026".to_owned());
+        route_params.insert("wrss".to_owned(), "euler_sig_v7".to_owned());
 
         let proto = WebcastResponse {
             messages: Vec::new(),
-            cursor: "cur_euler_2026".to_owned(),
+            cursor: "cur_euler_v7".to_owned(),
             fetch_interval: 1000,
             now: 1_733_600_000,
-            internal_ext: "ext_euler".to_owned(),
+            internal_ext: "ext_euler_v7".to_owned(),
             fetch_type: 2,
             route_params,
             heartbeat_duration: 10_000,
@@ -2323,58 +2368,51 @@ mod tests {
             push_server: "wss://webcast16-ws-c-useast2a.tiktok.com/webcast/im/push/v2/".to_owned(),
         };
 
-        let (euler_base, euler_server) = spawn_scripted_http_server(vec![
-            (
-                "200 OK",
-                "Content-Type: application/json\r\n",
-                room_info_json,
-            ),
-            (
-                "200 OK",
-                "Content-Type: application/octet-stream\r\nx-room-id: 7449876543210987654\r\nx-set-tt-cookie: ttwid=1%7Ceuler_ttwid; Path=/; HttpOnly\r\nSet-Cookie: msToken=tok_euler_42; Path=/\r\n",
-                proto.encode_to_vec(),
-            ),
-        ])
+        let (euler_base, euler_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: application/octet-stream\r\nx-room-id: 7449876543210987654\r\nx-set-tt-cookie: ttwid=1%7Ceuler_ttwid; Path=/; HttpOnly\r\nSet-Cookie: msToken=tok_euler_42; Path=/\r\n",
+            proto.encode_to_vec(),
+        )
         .await;
 
         let provider = EulerStreamProvider::new(
             format!("{euler_base}/webcast/fetch"),
             Some(Zeroizing::new("euler_api_key_secret_42".to_owned())),
-        );
+        )
+        .with_tiktok_web_base_url(web_base);
 
         let params = provider.sign_room_url("@tlacuache_", None).await.unwrap();
-        let euler_reqs = euler_server.await.unwrap();
+        let web_req = web_server.await.unwrap();
+        let euler_req = euler_server.await.unwrap();
 
-        assert_eq!(euler_reqs.len(), 2);
         assert!(
-            euler_reqs[0].starts_with("GET /webcast/room_info?unique_id=tlacuache_ HTTP/1.1"),
-            "expected EulerStream room_info request first, got: {}",
-            euler_reqs[0]
+            web_req.starts_with("GET /api-live/user/room/?aid=1988&sourceType=54&uniqueId=tlacuache_ HTTP/1.1"),
+            "expected TikTok /api-live/user/room/ lookup, got: {web_req}"
         );
         assert!(
-            euler_reqs[0]
+            !euler_req.contains("/webcast/room_info"),
+            "EulerStreamProvider must never call nonexistent /webcast/room_info: {euler_req}"
+        );
+        assert!(
+            euler_req.starts_with("GET /webcast/fetch?"),
+            "expected EulerStream /webcast/fetch request, got: {euler_req}"
+        );
+        assert!(euler_req.contains("client=ttlive-python"));
+        assert!(euler_req.contains("room_id=7449876543210987654"));
+        assert!(euler_req.contains("unique_id=tlacuache_"));
+        assert!(euler_req.contains("platform=web"));
+        assert!(euler_req.contains("client_enter=true"));
+        assert!(
+            euler_req
                 .to_ascii_lowercase()
                 .contains("x-api-key: euler_api_key_secret_42"),
-            "expected x-api-key header on room_info: {}",
-            euler_reqs[0]
-        );
-        assert!(
-            euler_reqs[1]
-                .starts_with("GET /webcast/rooms/7449876543210987654/connect?client_enter=true HTTP/1.1"),
-            "unexpected EulerStream connect request line: {}",
-            euler_reqs[1]
-        );
-        assert!(
-            euler_reqs[1]
-                .to_ascii_lowercase()
-                .contains("x-api-key: euler_api_key_secret_42"),
-            "expected x-api-key header on connect: {}",
-            euler_reqs[1]
+            "expected x-api-key header on /webcast/fetch: {euler_req}"
         );
 
         assert_eq!(params.room_id.as_deref(), Some("7449876543210987654"));
-        assert_eq!(params.cursor.as_deref(), Some("cur_euler_2026"));
-        assert!(params.ws_url.contains("wrss=euler_sig_2026"));
+        assert_eq!(params.cursor.as_deref(), Some("cur_euler_v7"));
+        assert!(params.ws_url.contains("wrss=euler_sig_v7"));
 
         let cookie_hdr = params
             .headers
@@ -2384,6 +2422,27 @@ mod tests {
             .unwrap_or("");
         assert!(cookie_hdr.contains("ttwid=1%7Ceuler_ttwid"));
         assert!(cookie_hdr.contains("msToken=tok_euler_42"));
+    }
+
+    #[tokio::test]
+    async fn eulerstream_provider_returns_room_offline_when_api_live_status_is_4() {
+        let offline_json =
+            br#"{"data":{"user":{"roomId":""},"liveRoom":{"status":4}},"statusCode":0}"#.to_vec();
+        let (web_base, web_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            offline_json,
+        )
+        .await;
+
+        let provider = EulerStreamProvider::new("http://127.0.0.1:9", None)
+            .with_tiktok_web_base_url(web_base);
+        let err = provider.sign_room_url("@g4p_", None).await.unwrap_err();
+        let web_req = web_server.await.unwrap();
+
+        assert!(web_req.starts_with("GET /api-live/user/room/?"));
+        assert_eq!(err, SignerError::RoomOffline("g4p_".to_owned()));
     }
 
     #[tokio::test]
@@ -2410,6 +2469,16 @@ mod tests {
                 br#"{"code":429,"message":"Rate limit exceeded"}"#.as_slice(),
             ),
         ] {
+            let api_json =
+                br#"{"data":{"user":{"roomId":"7441112223334445556"},"liveRoom":{"status":2}}}"#
+                    .to_vec();
+            let (web_base, _) = spawn_one_shot_http_server(
+                "",
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                api_json,
+            )
+            .await;
             let (euler_base, _) = spawn_one_shot_http_server(
                 "",
                 status_line,
@@ -2420,7 +2489,8 @@ mod tests {
             let provider = EulerStreamProvider::new(
                 euler_base,
                 Some(Zeroizing::new("test_key".to_owned())),
-            );
+            )
+            .with_tiktok_web_base_url(web_base);
             let err = provider.sign_room_url("@g4p_", None).await.unwrap_err();
             assert_eq!(err.code(), "TIKTOK_SIGNER_HTTP_ERROR");
             assert!(
@@ -2428,7 +2498,8 @@ mod tests {
                     err,
                     SignerError::HttpError { status, ref endpoint, ref snippet }
                     if status == expected_status
-                        && endpoint.contains("/webcast/room_info?unique_id=g4p_")
+                        && endpoint.contains("/webcast/fetch?")
+                        && endpoint.contains("room_id=7441112223334445556")
                         && !snippet.is_empty()
                 ),
                 "expected HttpError({expected_status}), got {err:?}"

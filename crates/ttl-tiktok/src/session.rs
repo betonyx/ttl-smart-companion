@@ -27,6 +27,7 @@ use crate::backoff::{
 };
 use crate::error::ActionError;
 use crate::proto::{build_heartbeat_frame, decode_push_frame};
+use crate::python_bridge::{PythonBridgeConfig, run_python_bridge_loop};
 use crate::signer::{SignatureProvider, SignedSessionParams, normalize_room_handle};
 
 /// Type-state marker enforcing read-only TikTok Live ingestion (zero outbound writes).
@@ -122,6 +123,19 @@ impl IngestSession<ReadOnly> {
     ) {
         run_ingest_loop(self.config, room_handle, signer, event_tx, state_tx, cancel).await;
     }
+
+    /// Runs live ingestion using the supervised optional local Python bridge
+    /// (`TikTokLive >= 7.0.0`) until `cancel` is triggered or a fatal error occurs.
+    pub async fn run_python_bridge(
+        self,
+        room_handle: String,
+        bridge_config: PythonBridgeConfig,
+        event_tx: mpsc::Sender<CoreEvent>,
+        state_tx: watch::Sender<ConnectionState>,
+        cancel: CancellationToken,
+    ) {
+        run_python_bridge_loop(room_handle, bridge_config, event_tx, state_tx, cancel).await;
+    }
 }
 
 impl IngestSession<Authenticated> {
@@ -169,6 +183,19 @@ impl IngestSession<Authenticated> {
         cancel: CancellationToken,
     ) {
         run_ingest_loop(self.config, room_handle, signer, event_tx, state_tx, cancel).await;
+    }
+
+    /// Runs live ingestion using the supervised optional local Python bridge
+    /// (`TikTokLive >= 7.0.0`) while preserving authenticated outbound dispatch.
+    pub async fn run_python_bridge(
+        self,
+        room_handle: String,
+        bridge_config: PythonBridgeConfig,
+        event_tx: mpsc::Sender<CoreEvent>,
+        state_tx: watch::Sender<ConnectionState>,
+        cancel: CancellationToken,
+    ) {
+        run_python_bridge_loop(room_handle, bridge_config, event_tx, state_tx, cancel).await;
     }
 }
 

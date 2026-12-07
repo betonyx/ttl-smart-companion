@@ -44,6 +44,10 @@ mkdir -p "$LOCALE_DST"
 cp "addons/ja-zh-locales/manifest.json" "$LOCALE_DST/manifest.json"
 cp -r "addons/ja-zh-locales/locales" "$LOCALE_DST/locales"
 
+# Optional Python bridge script (./data/scripts/tiktok_bridge.py)
+mkdir -p "$STAGE_DIR/data/scripts"
+cp "scripts/tiktok_bridge.py" "$STAGE_DIR/data/scripts/tiktok_bridge.py"
+
 ARCHIVE="$DIST_ROOT/${STAGE_NAME}.tar.gz"
 tar -C "$DIST_ROOT" -czf "$ARCHIVE" "$STAGE_NAME"
 sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"

@@ -25,4 +25,5 @@ tokio-util.workspace = true
 tracing.workspace = true
 ttl-protocol.workspace = true
 url.workspace = true
+uuid.workspace = true
 zeroize.workspace = true

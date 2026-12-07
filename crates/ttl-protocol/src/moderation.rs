@@ -159,11 +159,13 @@ pub enum TikTokSignerMode {
     /// and connects directly to TikTok Webcast without any third-party signer.
     #[default]
     DirectLocal,
-    /// EulerStream API (`https://api.eulerstream.com/webcast/rooms/{room_id}/connect`)
+    /// EulerStream API (`https://api.eulerstream.com/webcast/fetch`)
     /// with optional `x-api-key` authentication.
     EulerStream,
     /// User-defined custom or self-hosted signer endpoint URL with optional `x-api-key`.
     CustomSigner,
+    /// Optional local Python bridge (`TikTokLive>=7.0.0`) supervised child process.
+    PythonBridge,
 }
 
 impl TikTokSignerMode {
@@ -174,6 +176,7 @@ impl TikTokSignerMode {
             Self::DirectLocal => "direct_local",
             Self::EulerStream => "euler_stream",
             Self::CustomSigner => "custom_signer",
+            Self::PythonBridge => "python_bridge",
         }
     }
 }

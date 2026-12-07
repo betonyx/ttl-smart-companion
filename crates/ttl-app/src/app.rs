@@ -469,6 +469,11 @@ impl TtlApp {
                         TikTokSignerMode::CustomSigner,
                         self.i18n.t("settings.signer.mode_custom"),
                     );
+                    ui.radio_value(
+                        &mut self.signer_mode_draft,
+                        TikTokSignerMode::PythonBridge,
+                        self.i18n.t("settings.signer.mode_python_bridge"),
+                    );
                 });
 
                 if self.signer_mode_draft != prev_mode {
@@ -491,17 +496,26 @@ impl TtlApp {
                             .color(theme::TEXT_MUTED),
                     );
                 } else {
-                    // Signer Endpoint URL
-                    ui.label(
-                        RichText::new(self.i18n.t("toolbar.signer_url"))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.signer_url_input)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
+                    if self.signer_mode_draft == TikTokSignerMode::PythonBridge {
+                        ui.label(
+                            RichText::new(self.i18n.t("settings.signer.python_bridge_note"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                    } else {
+                        // Signer Endpoint URL
+                        ui.label(
+                            RichText::new(self.i18n.t("toolbar.signer_url"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.signer_url_input)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(6.0);
+                    }
 
                     // Secure Signer API Key (stored strictly in OS Keyring / Encrypted Vault)
                     ui.horizontal(|ui| {
