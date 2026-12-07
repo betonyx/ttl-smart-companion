@@ -1,7 +1,5 @@
-﻿/target/
-**/target/
-/data/
-*.log
-*.tmp
-.env
-Thumbs.db
+﻿/target
+/data
+*.db
+*.db-journal
+*.jsonl

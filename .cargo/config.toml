@@ -1,0 +1,5 @@
+# Use Rust's bundled self-contained MinGW linker on x86_64-pc-windows-gnu so
+# builds succeed cleanly even when an external MinGW GCC lives under a user path
+# containing spaces. Ignored on MSVC and Linux targets.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

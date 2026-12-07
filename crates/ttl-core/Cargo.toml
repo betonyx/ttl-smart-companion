@@ -1,0 +1,24 @@
+[package]
+name = "ttl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless microkernel orchestrator, Event Bus, Session Recorder/Replayer, and Synthetic Event Emitter."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ttl-protocol.workspace = true
+ttl-storage.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

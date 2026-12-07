@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ttl-protocol",
+    "crates/ttl-storage",
+    "crates/ttl-core",
+    "crates/ttl-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["TTL Smart Companion Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+large_enum_variant = "deny"
+redundant_clone = "warn"
+needless_collect = "warn"
+
+[workspace.dependencies]
+ttl-protocol = { path = "crates/ttl-protocol" }
+ttl-storage = { path = "crates/ttl-storage" }
+ttl-core = { path = "crates/ttl-core" }
+
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+egui_dock = { version = "0.16", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }

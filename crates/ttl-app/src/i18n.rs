@@ -1,0 +1,158 @@
+//! Built-in localization (`i18n`) engine with deterministic fallback chain
+//! (SRS Section 5.2):
+//!
+//! 1. Active selected locale (Core or Addon catalog)
+//! 2. Base language tag (e.g. `es-AR` -> `es-MX`)
+//! 3. Core default (`en-US`)
+//! 4. Raw translation key + `tracing::warn!` (never panics or returns empty)
+
+use std::collections::{BTreeMap, HashMap};
+
+use tracing::warn;
+
+const EN_US_JSON: &str = include_str!("../locales/en-US.json");
+const ES_MX_JSON: &str = include_str!("../locales/es-MX.json");
+
+/// Default fallback locale guaranteed to be embedded in `ttl-app`.
+pub const DEFAULT_LOCALE: &str = "en-US";
+
+/// Localization catalog supporting built-in and hot-loaded community locales.
+#[derive(Debug, Clone)]
+pub struct I18n {
+    active_locale: String,
+    catalogs: BTreeMap<String, HashMap<String, String>>,
+}
+
+impl I18n {
+    /// Creates the localization engine preloaded with `en-US` and `es-MX`.
+    #[must_use]
+    pub fn new(initial_locale: &str) -> Self {
+        let mut catalogs = BTreeMap::new();
+
+        if let Ok(en_map) = serde_json::from_str::<HashMap<String, String>>(EN_US_JSON) {
+            catalogs.insert(DEFAULT_LOCALE.to_owned(), en_map);
+        }
+        if let Ok(es_map) = serde_json::from_str::<HashMap<String, String>>(ES_MX_JSON) {
+            catalogs.insert("es-MX".to_owned(), es_map);
+        }
+
+        let active_locale = if initial_locale.trim().is_empty() {
+            DEFAULT_LOCALE.to_owned()
+        } else {
+            initial_locale.to_owned()
+        };
+
+        Self {
+            active_locale,
+            catalogs,
+        }
+    }
+
+    /// Returns the currently selected locale tag (e.g. `en-US`, `es-MX`).
+    #[must_use]
+    pub fn active_locale(&self) -> &str {
+        &self.active_locale
+    }
+
+    /// Switches the active locale at runtime without restarting the application.
+    pub fn set_locale(&mut self, locale: impl Into<String>) {
+        self.active_locale = locale.into();
+    }
+
+    /// Registers or updates a locale catalog (supports future `locale:register` addons).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "extension hook for M5 locale:register addons")
+    )]
+    pub fn register_locale(
+        &mut self,
+        locale: impl Into<String>,
+        entries: HashMap<String, String>,
+    ) {
+        self.catalogs.insert(locale.into(), entries);
+    }
+
+    /// Lists all registered locale tags in deterministic sorted order.
+    #[must_use]
+    pub fn available_locales(&self) -> Vec<String> {
+        self.catalogs.keys().cloned().collect()
+    }
+
+    /// Translates `key` following the deterministic 4-step fallback chain.
+    #[must_use]
+    pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
+        // 1. Exact active locale match.
+        if let Some(val) = self
+            .catalogs
+            .get(&self.active_locale)
+            .and_then(|map| map.get(key))
+        {
+            return val.as_str();
+        }
+
+        // 2. Base language tag fallback (e.g. `es-AR` -> `es-MX`).
+        let base_lang = base_language_tag(&self.active_locale);
+        if !base_lang.is_empty() {
+            for (tag, map) in &self.catalogs {
+                if tag != &self.active_locale
+                    && base_language_tag(tag).eq_ignore_ascii_case(base_lang)
+                    && let Some(val) = map.get(key)
+                {
+                    return val.as_str();
+                }
+            }
+        }
+
+        // 3. Core default (`en-US`).
+        if let Some(val) = self
+            .catalogs
+            .get(DEFAULT_LOCALE)
+            .and_then(|map| map.get(key))
+        {
+            return val.as_str();
+        }
+
+        // 4. Raw translation key + warning.
+        warn!(locale = %self.active_locale, key, "Missing translation key; falling back to raw key");
+        key
+    }
+}
+
+fn base_language_tag(locale: &str) -> &str {
+    locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_between_en_us_and_es_mx() {
+        let mut i18n = I18n::new("en-US");
+        assert_eq!(i18n.t("toolbar.save_layout"), "Save Layout");
+
+        i18n.set_locale("es-MX");
+        assert_eq!(i18n.t("toolbar.save_layout"), "Guardar diseño");
+    }
+
+    #[test]
+    fn falls_back_through_base_language_then_en_us_then_raw_key() {
+        let mut i18n = I18n::new("es-AR");
+        // 1 -> 2: es-AR falls back to es-MX via base language `es`.
+        assert_eq!(i18n.t("toolbar.save_layout"), "Guardar diseño");
+
+        // 1 -> 2 -> 3: register a partial custom locale that lacks a key; falls back to en-US.
+        let mut partial_fr = HashMap::new();
+        partial_fr.insert("toolbar.language".to_owned(), "Langue".to_owned());
+        i18n.register_locale("fr-FR", partial_fr);
+        i18n.set_locale("fr-FR");
+        assert_eq!(i18n.t("toolbar.language"), "Langue");
+        assert_eq!(i18n.t("toolbar.save_layout"), "Save Layout");
+
+        // 4: completely missing key returns raw key without panicking.
+        assert_eq!(i18n.t("nonexistent.key"), "nonexistent.key");
+    }
+}
