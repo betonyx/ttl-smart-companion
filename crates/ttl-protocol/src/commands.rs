@@ -147,6 +147,8 @@ pub enum CoreCommand {
     },
     /// Disable authenticated outbound actions and revert to Read-Only ingestion.
     DisableAuthenticatedSession,
+    /// Rotate the local Browser Bridge authentication token and disconnect any stale extension client.
+    RegenerateBridgeToken,
     /// Connect or reconnect to OBS Studio WebSocket v5 at `host:port` (password loaded securely via `ttl-storage`).
     ConnectObs {
         /// OBS WebSocket host (typically `127.0.0.1`).

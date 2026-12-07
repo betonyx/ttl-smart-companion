@@ -7,6 +7,7 @@
 pub mod addons;
 pub mod audio;
 pub mod automation;
+pub mod bridge;
 pub mod commands;
 pub mod crm;
 pub mod events;
@@ -32,6 +33,10 @@ pub use automation::{
     AutomationRule, ConditionOp, ContextProfileConfig, ProfileStateSnapshot, RuleAction,
     RuleCondition, RuleCooldown, RuleExecutionRecord, RuleExecutionStatus, RuleTrigger, RulesFile,
     default_context_profiles,
+};
+pub use bridge::{
+    BROWSER_BRIDGE_WS_PATH, BridgeClientMessage, BridgeModActionKind, BridgeServerMessage,
+    BrowserBridgeStatus, DEFAULT_BROWSER_BRIDGE_PORT,
 };
 pub use commands::{CoreCommand, SyntheticEventKind};
 pub use crm::{

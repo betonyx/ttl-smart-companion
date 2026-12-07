@@ -144,6 +144,18 @@ impl DataPaths {
         self.root.join("addons")
     }
 
+    /// Path to the bundled Chromium MV3 Browser Bridge extension (`./data/addons/browser-bridge-ext`).
+    #[must_use]
+    pub fn browser_bridge_ext_dir(&self) -> PathBuf {
+        self.addons_dir().join("browser-bridge-ext")
+    }
+
+    /// Path to the local-only Browser Bridge auth token file (`./data/.bridge_token`).
+    #[must_use]
+    pub fn bridge_token_path(&self) -> PathBuf {
+        self.root.join(".bridge_token")
+    }
+
     /// Path to `./data/scripts/` (optional helper scripts such as `tiktok_bridge.py`).
     #[must_use]
     pub fn scripts_dir(&self) -> PathBuf {

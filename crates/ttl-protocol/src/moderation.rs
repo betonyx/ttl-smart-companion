@@ -193,13 +193,21 @@ pub enum AuthSessionMode {
         /// Credential backend supplying session cookies.
         backend: AuthBackend,
     },
+    /// Outbound chat and moderation routed through the connected local Browser Bridge MV3 extension.
+    BrowserBridge,
 }
 
 impl AuthSessionMode {
-    /// Returns `true` when authenticated outbound actions are enabled.
+    /// Returns `true` when outbound actions are enabled (Browser Bridge or authenticated session).
     #[must_use]
     pub const fn is_authenticated(self) -> bool {
-        matches!(self, Self::Authenticated { .. })
+        matches!(self, Self::Authenticated { .. } | Self::BrowserBridge)
+    }
+
+    /// Returns `true` when the local Browser Bridge extension is the active outbound transport.
+    #[must_use]
+    pub const fn is_browser_bridge(self) -> bool {
+        matches!(self, Self::BrowserBridge)
     }
 }
 

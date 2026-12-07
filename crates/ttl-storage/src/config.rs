@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy, TikTokSignerMode};
 use ttl_protocol::{
     AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET, AuthBackend,
-    AutoModConfig, ContextProfileConfig, CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OBS_HOST,
-    DEFAULT_OBS_PORT, default_context_profiles,
+    AutoModConfig, ContextProfileConfig, CrmAutoTagConfig, CustomCommandConfig,
+    DEFAULT_BROWSER_BRIDGE_PORT, DEFAULT_OBS_HOST, DEFAULT_OBS_PORT, default_context_profiles,
 };
 
 use crate::error::{StorageError, StorageResult};
@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub active_layout: String,
     /// Loopback port reserved for the External Overlay Host (M5).
     pub overlay_port: u16,
+    /// Loopback port for the local Browser Bridge WebSocket server (`127.0.0.1:<port>/bridge`).
+    pub bridge_port: u16,
     /// TikTok Live connection / signature provider mode (`direct_local` default).
     pub signer_mode: TikTokSignerMode,
     /// Configurable HTTP signer endpoint URL (EulerStream API base or self-hosted signer).
@@ -74,6 +76,7 @@ impl Default for AppConfig {
             locale: "en-US".to_owned(),
             active_layout: "desktop_moderation".to_owned(),
             overlay_port: 17845,
+            bridge_port: DEFAULT_BROWSER_BRIDGE_PORT,
             signer_mode: TikTokSignerMode::DirectLocal,
             signer_url: DEFAULT_SIGNER_URL.to_owned(),
             last_room_handle: "@creator".to_owned(),

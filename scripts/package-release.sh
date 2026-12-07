@@ -44,9 +44,15 @@ mkdir -p "$LOCALE_DST"
 cp "addons/ja-zh-locales/manifest.json" "$LOCALE_DST/manifest.json"
 cp -r "addons/ja-zh-locales/locales" "$LOCALE_DST/locales"
 
-# Optional Python bridge script (./data/scripts/tiktok_bridge.py)
+# Lightweight Chromium MV3 Browser Bridge extension
+cp -r "addons/browser-bridge-ext" "$STAGE_DIR/data/addons/browser-bridge-ext"
+
+# Optional Python bridge & Browser Bridge launcher scripts (./data/scripts/)
 mkdir -p "$STAGE_DIR/data/scripts"
 cp "scripts/tiktok_bridge.py" "$STAGE_DIR/data/scripts/tiktok_bridge.py"
+cp "scripts/launch-browser-bridge.ps1" "$STAGE_DIR/data/scripts/launch-browser-bridge.ps1"
+cp "scripts/launch-browser-bridge.sh" "$STAGE_DIR/data/scripts/launch-browser-bridge.sh"
+chmod +x "$STAGE_DIR/data/scripts/launch-browser-bridge.sh"
 
 ARCHIVE="$DIST_ROOT/${STAGE_NAME}.tar.gz"
 tar -C "$DIST_ROOT" -czf "$ARCHIVE" "$STAGE_NAME"

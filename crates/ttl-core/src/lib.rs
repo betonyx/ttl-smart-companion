@@ -4,8 +4,12 @@
 //! integration tests, CLI replay benchmarks, and CI verification.
 
 mod addon_bridge;
+mod bridge_server;
 pub mod bus;
+mod commands;
+mod crm_sync;
 pub mod error;
+mod ingest_router;
 pub mod kernel;
 pub mod pipeline;
 pub mod profiles;

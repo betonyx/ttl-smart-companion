@@ -53,10 +53,15 @@ try {
     Copy-Item "addons\ja-zh-locales\manifest.json" (Join-Path $LocaleDst "manifest.json")
     Copy-Item -Recurse "addons\ja-zh-locales\locales" (Join-Path $LocaleDst "locales")
 
-    # Optional Python bridge script (./data/scripts/tiktok_bridge.py)
+    # Lightweight Chromium MV3 Browser Bridge extension
+    Copy-Item -Recurse "addons\browser-bridge-ext" (Join-Path $AddonsOut "browser-bridge-ext")
+
+    # Optional Python bridge & Browser Bridge launcher scripts (./data/scripts/)
     $ScriptsOut = Join-Path $StageDir "data\scripts"
     New-Item -ItemType Directory -Path $ScriptsOut | Out-Null
     Copy-Item "scripts\tiktok_bridge.py" (Join-Path $ScriptsOut "tiktok_bridge.py")
+    Copy-Item "scripts\launch-browser-bridge.ps1" (Join-Path $ScriptsOut "launch-browser-bridge.ps1")
+    Copy-Item "scripts\launch-browser-bridge.sh" (Join-Path $ScriptsOut "launch-browser-bridge.sh")
 
     # Archive & SHA-256 checksum
     $ZipPath = Join-Path $DistRoot "$StageName.zip"

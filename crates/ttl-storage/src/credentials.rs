@@ -747,6 +747,47 @@ fn derive_key(
     Ok(key)
 }
 
+/// Generates a cryptographically random 32-byte (64-char lowercase hex) token
+/// for authenticating the local loopback Browser Bridge WebSocket extension.
+#[must_use]
+pub fn generate_bridge_token() -> Zeroizing<String> {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Zeroizing::new(hex)
+}
+
+/// Loads an existing 64-char hex Browser Bridge token from `path`, or generates
+/// and persists a fresh one with restricted permissions (`0600` on Unix).
+pub fn load_or_create_bridge_token(path: &Path) -> StorageResult<Zeroizing<String>> {
+    if path.is_file()
+        && let Ok(raw) = fs::read_to_string(path)
+    {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Zeroizing::new(trimmed.to_ascii_lowercase()));
+        }
+    }
+    regenerate_bridge_token(path)
+}
+
+/// Generates a fresh 32-byte random hex Browser Bridge token and persists it
+/// atomically to `path` (`0600` on Unix). Never written to `config.toml` or logs.
+pub fn regenerate_bridge_token(path: &Path) -> StorageResult<Zeroizing<String>> {
+    let token = generate_bridge_token();
+    write_bytes_atomic(path, token.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -871,5 +912,22 @@ mod tests {
         let explicit = TikTokCredentials::new("sess_override|old_idc", "new_idc");
         assert_eq!(explicit.session_id, "sess_override");
         assert_eq!(explicit.tt_target_idc, "new_idc");
+    }
+
+    #[test]
+    fn bridge_token_generates_loads_and_rotates_64_hex_chars() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".bridge_token");
+
+        let t1 = load_or_create_bridge_token(&path).unwrap();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let t1_reloaded = load_or_create_bridge_token(&path).unwrap();
+        assert_eq!(t1_reloaded.as_str(), t1.as_str());
+
+        let t2 = regenerate_bridge_token(&path).unwrap();
+        assert_eq!(t2.len(), 64);
+        assert_ne!(t2.as_str(), t1.as_str());
     }
 }

@@ -22,14 +22,12 @@ use ttl_obs::{ObsClient, ObsClientConfig, ObsClientEvent};
 use ttl_overlay_host::{BoundOverlayHost, OverlayHostConfig, OverlayHostHandle};
 use ttl_protocol::{
     AddonStatusSnapshot, AudioTtsSnapshot, AuthBackend, AuthSessionMode, AutoModConfig,
-    AutoModMode, AutomationRule, CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent,
-    CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OVERLAY_PORT, EventEnvelope, EventSource,
-    HealthSeverity, HealthSubsystem, ModerationActionEvent, ModerationActionKind,
-    ModerationActorType, ModerationAuditEntry, ModerationStatus, ObsCommand, ObsConnectionState,
-    ObsStateSnapshot, OutboundAction, OverlayHealthResponse, OverlaySessionSource,
-    ProfileStateSnapshot, RegisteredLocaleCatalog, RuleAction, RuleExecutionRecord, RulesFile,
-    StorageMode, SystemHealthEvent, TagSource, TikTokSignerMode, ViewerId, ViewerProfile,
-    ViewerQuery, ViewerSummary,
+    AutoModMode, AutomationRule, BrowserBridgeStatus, CircuitBreakerState, ConnectionState,
+    CoreCommand, CoreEvent, CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OVERLAY_PORT,
+    EventEnvelope, EventSource, HealthSeverity, HealthSubsystem, ModerationAuditEntry, ObsCommand,
+    ObsStateSnapshot, OverlayHealthResponse, OverlaySessionSource, ProfileStateSnapshot,
+    RegisteredLocaleCatalog, RuleExecutionRecord, RulesFile, StorageMode, SystemHealthEvent,
+    TikTokSignerMode, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
 };
 use ttl_storage::{
     AppConfig, DataPaths, ObsPassword, OsBindings, OsKeyringStore, SignerApiKey,
@@ -37,32 +35,33 @@ use ttl_storage::{
     default_audio_aliases, load_or_default_toml, write_toml_atomic,
 };
 use ttl_tiktok::{
-    ActionDispatcher, AuthSessionCookies, BridgeOutboundRequest, CustomSignerProvider,
-    DirectLocalProvider, EulerStreamProvider, HybridActionTransport, IngestConfig, IngestSession,
-    PythonBridgeConfig, SignatureProvider,
+    ActionDispatcher, AuthSessionCookies, HttpActionTransport, IngestConfig, SignatureProvider,
 };
 use zeroize::Zeroizing;
 
 use crate::addon_bridge::{
     AddonActionRouterContext, handle_addon_action_call, upsert_registered_locale,
 };
+use crate::bridge_server::{BridgeRuntime, init_bridge_token};
 use crate::bus::EventBus;
+use crate::commands::{RouterState, handle_core_command};
+use crate::crm_sync::{CrmSyncState, is_crm_mutating_event};
 use crate::error::{CoreError, CoreResult};
-use crate::pipeline::{
-    ModerationRecordInput, PipelineModContext, enrich_event_with_crm, execute_outbound_or_block,
-    record_and_emit_moderation, run_automod_pipeline,
+use crate::ingest_router::{
+    dispatch_rule_actions, emit_profile_switch, sync_breaker_snapshot, sync_profile_snapshot,
+    sync_rule_executions,
 };
+use crate::pipeline::{PipelineModContext, enrich_event_with_crm, run_automod_pipeline};
 use crate::profiles::{ProfileEngine, SafeProcessScanner};
 use crate::recorder::SessionRecorder;
-use crate::replayer::SessionReplayer;
-use crate::rules::{DispatchedRuleAction, RuleEngine, schedule_obs_source_auto_revert};
+use crate::rules::RuleEngine;
 use crate::synthetic::SyntheticEmitter;
 
 /// Bounded inbound command channel capacity (SRS 4.2).
 pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
 const INGEST_EVENT_CHANNEL_CAPACITY: usize = 512;
 const AUTH_CHANNEL_CAPACITY: usize = 8;
-const OBS_CMD_CHANNEL_CAPACITY: usize = 64;
+pub(crate) const OBS_CMD_CHANNEL_CAPACITY: usize = 64;
 const OBS_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Live snapshot of microkernel ingestion, recording, replay, auth, and AutoMod
@@ -87,12 +86,14 @@ pub struct CoreStatusSnapshot {
     pub recorded_events: u64,
     /// Active `.jsonl` replay file path if replay is currently running.
     pub replaying_path: Option<PathBuf>,
-    /// Active TikTok session capability mode (`ReadOnly` default vs `Authenticated`).
+    /// Active TikTok session capability mode (`ReadOnly`, `BrowserBridge`, or `Authenticated`).
     pub auth_mode: AuthSessionMode,
     /// Active local AutoMod enforcement mode (`DryRun` vs `Enforce`).
     pub automod_mode: AutoModMode,
     /// Current state of the outbound Circuit Breaker (`Closed` / `Open` / `HalfOpen`).
     pub circuit_breaker_state: CircuitBreakerState,
+    /// Live loopback Browser Bridge extension connection status.
+    pub browser_bridge: BrowserBridgeStatus,
 }
 
 /// Private channel message for activating authenticated mode without exposing
@@ -133,6 +134,7 @@ pub struct CoreHandle {
     overlay_host: Arc<RwLock<Option<OverlayHostHandle>>>,
     addons_handle: Arc<RwLock<Option<AddonSupervisorHandle>>>,
     registered_locales: Arc<RwLock<Vec<RegisteredLocaleCatalog>>>,
+    bridge_token: Arc<RwLock<Zeroizing<String>>>,
     cancel: CancellationToken,
 }
 
@@ -362,6 +364,15 @@ impl CoreHandle {
         &self.storage
     }
 
+    /// Returns the current local-only Browser Bridge auth token (for UI copy button; never logged).
+    #[must_use]
+    pub fn browser_bridge_token(&self) -> Zeroizing<String> {
+        self.bridge_token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Zeroizing::new(String::new()))
+    }
+
     /// Triggers cooperative cancellation of all microkernel background tasks.
     pub fn request_shutdown(&self) {
         self.cancel.cancel();
@@ -455,8 +466,16 @@ impl CoreKernel {
             has_signer_api_key: has_initial_signer_key,
             auth_mode: initial_auth_mode,
             automod_mode: config.automod.mode,
+            browser_bridge: BrowserBridgeStatus {
+                port: config.bridge_port,
+                ..BrowserBridgeStatus::default()
+            },
             ..CoreStatusSnapshot::default()
         }));
+        let bridge_token = Arc::new(RwLock::new(init_bridge_token(
+            &storage_startup.handle,
+            &paths,
+        )));
         let crm_cache = Arc::new(RwLock::new(Vec::new()));
         let obs_snapshot = Arc::new(RwLock::new(ObsStateSnapshot {
             host: config.obs_host.clone(),
@@ -519,6 +538,7 @@ impl CoreKernel {
             overlay_host: Arc::clone(&overlay_host),
             addons_handle: Arc::clone(&addons_handle),
             registered_locales: Arc::clone(&registered_locales),
+            bridge_token: Arc::clone(&bridge_token),
             cancel: cancel.clone(),
         };
 
@@ -550,6 +570,8 @@ impl CoreKernel {
             profile_snapshot,
             overlay_port: config.overlay_port,
             overlay_host,
+            bridge_port: config.bridge_port,
+            bridge_token,
             initial_enabled_addons: config.enabled_addons.clone(),
             addons_handle,
             registered_locales,
@@ -603,37 +625,39 @@ impl CoreKernel {
     }
 }
 
-struct RouterContext {
-    bus: EventBus,
-    storage: StorageHandle,
-    paths: DataPaths,
-    auto_tags: CrmAutoTagConfig,
-    automod_config: AutoModConfig,
-    custom_commands: Vec<CustomCommandConfig>,
-    signer_mode: TikTokSignerMode,
-    signer_url: String,
-    signer_api_key: Option<SignerApiKey>,
-    initial_tiktok_creds: Option<TikTokCredentials>,
-    initial_auth_backend: AuthBackend,
-    custom_signer: Option<Arc<dyn SignatureProvider>>,
-    ingest_config: IngestConfig,
-    status: Arc<RwLock<CoreStatusSnapshot>>,
-    crm_cache: Arc<RwLock<Vec<ViewerSummary>>>,
-    obs_snapshot: Arc<RwLock<ObsStateSnapshot>>,
-    audio: AudioTtsHandle,
-    os_bindings: OsBindings,
-    initial_rules: Vec<AutomationRule>,
-    rules_cache: Arc<RwLock<Vec<AutomationRule>>>,
-    rule_executions_cache: Arc<RwLock<Vec<RuleExecutionRecord>>>,
-    initial_profile_id: String,
-    initial_profiles: Vec<ttl_protocol::ContextProfileConfig>,
-    profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
-    overlay_port: u16,
-    overlay_host: Arc<RwLock<Option<OverlayHostHandle>>>,
-    initial_enabled_addons: Vec<String>,
-    addons_handle: Arc<RwLock<Option<AddonSupervisorHandle>>>,
-    registered_locales: Arc<RwLock<Vec<RegisteredLocaleCatalog>>>,
-    cancel: CancellationToken,
+pub(crate) struct RouterContext {
+    pub bus: EventBus,
+    pub storage: StorageHandle,
+    pub paths: DataPaths,
+    pub auto_tags: CrmAutoTagConfig,
+    pub automod_config: AutoModConfig,
+    pub custom_commands: Vec<CustomCommandConfig>,
+    pub signer_mode: TikTokSignerMode,
+    pub signer_url: String,
+    pub signer_api_key: Option<SignerApiKey>,
+    pub initial_tiktok_creds: Option<TikTokCredentials>,
+    pub initial_auth_backend: AuthBackend,
+    pub custom_signer: Option<Arc<dyn SignatureProvider>>,
+    pub ingest_config: IngestConfig,
+    pub status: Arc<RwLock<CoreStatusSnapshot>>,
+    pub crm_cache: Arc<RwLock<Vec<ViewerSummary>>>,
+    pub obs_snapshot: Arc<RwLock<ObsStateSnapshot>>,
+    pub audio: AudioTtsHandle,
+    pub os_bindings: OsBindings,
+    pub initial_rules: Vec<AutomationRule>,
+    pub rules_cache: Arc<RwLock<Vec<AutomationRule>>>,
+    pub rule_executions_cache: Arc<RwLock<Vec<RuleExecutionRecord>>>,
+    pub initial_profile_id: String,
+    pub initial_profiles: Vec<ttl_protocol::ContextProfileConfig>,
+    pub profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
+    pub overlay_port: u16,
+    pub overlay_host: Arc<RwLock<Option<OverlayHostHandle>>>,
+    pub bridge_port: u16,
+    pub bridge_token: Arc<RwLock<Zeroizing<String>>>,
+    pub initial_enabled_addons: Vec<String>,
+    pub addons_handle: Arc<RwLock<Option<AddonSupervisorHandle>>>,
+    pub registered_locales: Arc<RwLock<Vec<RegisteredLocaleCatalog>>>,
+    pub cancel: CancellationToken,
 }
 
 async fn run_command_router(
@@ -652,29 +676,39 @@ async fn run_command_router(
     let mut recorder: Option<SessionRecorder> = None;
     let mut active_replay_cancel: Option<CancellationToken> = None;
     let mut active_ingest_cancel: Option<CancellationToken> = None;
-    let bridge_action_tx: Arc<RwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>> =
-        Arc::new(RwLock::new(None));
     let mut active_tiktok_creds: Option<TikTokCredentials> = ctx.initial_tiktok_creds.take();
+    let mut active_auth_backend: AuthBackend = ctx.initial_auth_backend;
     let mut active_obs_cancel: Option<CancellationToken> = None;
     let mut active_obs_cmd_tx: Option<mpsc::Sender<ObsCommand>> = None;
     let mut child_tasks: JoinSet<()> = JoinSet::new();
     let mut bus_rx = ctx.bus.subscribe();
 
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<CoreEvent>(INGEST_EVENT_CHANNEL_CAPACITY);
+    let initial_bridge_token = ctx
+        .bridge_token
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| Zeroizing::new(String::new()));
+    let mut bridge_runtime = BridgeRuntime::start(
+        ctx.bridge_port,
+        initial_bridge_token,
+        ingest_tx.clone(),
+        &ctx.status,
+        ctx.cancel.child_token(),
+    )
+    .await;
+
     let mut active_dispatcher: Option<Arc<ActionDispatcher>> =
         active_tiktok_creds.as_ref().map(|creds| {
             let cookies = AuthSessionCookies::new(
                 creds.session_id.clone(),
                 creds.tt_target_idc.clone(),
             );
-            let transport = Arc::new(HybridActionTransport::new(
-                cookies,
-                Arc::clone(&bridge_action_tx),
-            ));
+            let transport = Arc::new(HttpActionTransport::new(cookies));
             let dispatcher = Arc::new(ActionDispatcher::new(transport, Some(ingest_tx.clone())));
             if let Ok(mut guard) = ctx.status.write() {
                 guard.auth_mode = AuthSessionMode::Authenticated {
-                    backend: ctx.initial_auth_backend,
+                    backend: active_auth_backend,
                 };
                 guard.circuit_breaker_state = dispatcher.circuit_breaker_state();
             }
@@ -687,11 +721,7 @@ async fn run_command_router(
     let (side_effect_tx, mut side_effect_rx) = mpsc::channel::<SupervisorSideEffect>(64);
     let mut active_room_handle = "@creator".to_owned();
     let mut active_room_id: Option<String> = None;
-    let mut last_crm_query = ViewerQuery::default();
-    let mut crm_cache_dirty = false;
-    let mut last_crm_cache_sync = Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .unwrap_or_else(Instant::now);
+    let mut crm_sync = CrmSyncState::new();
     let mut crm_sync_interval = tokio::time::interval(Duration::from_millis(500));
     crm_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let session_started_at = Utc::now();
@@ -804,25 +834,15 @@ async fn run_command_router(
     });
 
     // Seed initial CRM cache on startup so the UI immediately shows persisted viewers.
-    if let Ok(initial_viewers) = ctx.storage.query_viewers(last_crm_query.clone()).await
-        && let Ok(mut guard) = ctx.crm_cache.write()
-    {
-        *guard = initial_viewers;
-    }
+    crm_sync.refresh_now(&ctx.storage, &ctx.crm_cache).await;
 
     loop {
         tokio::select! {
             () = ctx.cancel.cancelled() => {
                 break;
             }
-            _ = crm_sync_interval.tick(), if crm_cache_dirty => {
-                if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
-                    && let Ok(mut guard) = ctx.crm_cache.write()
-                {
-                    *guard = rows;
-                }
-                crm_cache_dirty = false;
-                last_crm_cache_sync = Instant::now();
+            _ = crm_sync_interval.tick() => {
+                crm_sync.flush_if_dirty(&ctx.storage, &ctx.crm_cache).await;
             }
             Some(process_names) = proc_rx.recv() => {
                 let now = Instant::now();
@@ -856,11 +876,12 @@ async fn run_command_router(
                 }
             }
             Some(call) = addon_action_rx.recv() => {
+                let effective = bridge_runtime.effective_dispatcher(&active_dispatcher);
                 let action_ctx = AddonActionRouterContext {
                     storage: &ctx.storage,
                     audio: &ctx.audio,
                     obs_cmd_tx: active_obs_cmd_tx.as_ref(),
-                    dispatcher: active_dispatcher.as_ref(),
+                    dispatcher: effective,
                     active_room_id: active_room_id.as_deref(),
                     overlay_host: overlay_handle.as_ref(),
                     addons_root: &ctx.paths.addons_dir(),
@@ -868,7 +889,7 @@ async fn run_command_router(
                     bus: &ctx.bus,
                 };
                 handle_addon_action_call(&action_ctx, call).await;
-                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                sync_breaker_snapshot(effective, &ctx.status);
             }
             Some(side_effect) = side_effect_rx.recv() => {
                 match side_effect {
@@ -979,10 +1000,8 @@ async fn run_command_router(
                             creds.tt_target_idc.clone(),
                         );
                         active_tiktok_creds = Some(creds);
-                        let transport = Arc::new(HybridActionTransport::new(
-                            cookies,
-                            Arc::clone(&bridge_action_tx),
-                        ));
+                        active_auth_backend = backend;
+                        let transport = Arc::new(HttpActionTransport::new(cookies));
                         let dispatcher = Arc::new(ActionDispatcher::new(
                             transport,
                             Some(ingest_tx.clone()),
@@ -990,7 +1009,9 @@ async fn run_command_router(
                         let cb_state = dispatcher.circuit_breaker_state();
                         active_dispatcher = Some(dispatcher);
                         if let Ok(mut guard) = ctx.status.write() {
-                            guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            if !guard.browser_bridge.is_ready() {
+                                guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            }
                             guard.circuit_breaker_state = cb_state;
                         }
                         ctx.bus.emit(
@@ -1007,10 +1028,13 @@ async fn run_command_router(
                         );
                     }
                     AuthActivationRequest::WithCustomDispatcher { backend, dispatcher } => {
+                        active_auth_backend = backend;
                         let cb_state = dispatcher.circuit_breaker_state();
                         active_dispatcher = Some(dispatcher);
                         if let Ok(mut guard) = ctx.status.write() {
-                            guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            if !guard.browser_bridge.is_ready() {
+                                guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            }
                             guard.circuit_breaker_state = cb_state;
                         }
                         ctx.bus.emit(
@@ -1028,9 +1052,27 @@ async fn run_command_router(
                     }
                 }
             }
+            changed = async {
+                match bridge_runtime.status_rx.as_mut() {
+                    Some(rx) => rx.changed().await.ok(),
+                    None => std::future::pending().await,
+                }
+            }, if bridge_runtime.status_rx.is_some() => {
+                if changed.is_some()
+                    && let Some(rx) = &bridge_runtime.status_rx
+                {
+                    let snap = rx.borrow().clone();
+                    bridge_runtime.sync_status(
+                        snap,
+                        &active_dispatcher,
+                        active_auth_backend,
+                        &ctx.status,
+                    );
+                }
+            }
             Some(raw_live_event) = ingest_rx.recv() => {
-                // Keep CircuitBreaker status snapshot synced whenever health events arrive.
-                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                let effective = bridge_runtime.effective_dispatcher(&active_dispatcher);
+                sync_breaker_snapshot(effective, &ctx.status);
 
                 // Stage 2: CRM Enrichment
                 let is_crm_event = is_crm_mutating_event(&raw_live_event);
@@ -1044,25 +1086,16 @@ async fn run_command_router(
                 )
                 .await;
                 if is_crm_event {
-                    if last_crm_cache_sync.elapsed() >= Duration::from_millis(250) {
-                        if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
-                            && let Ok(mut guard) = ctx.crm_cache.write()
-                        {
-                            *guard = rows;
-                        }
-                        crm_cache_dirty = false;
-                        last_crm_cache_sync = Instant::now();
-                    } else {
-                        crm_cache_dirty = true;
-                    }
+                    crm_sync.notify_mutation(&ctx.storage, &ctx.crm_cache).await;
                 }
 
                 // Stages 3-5: AutoMod Anti-Spam, Mod Reply Commands, Custom Commands
                 let processed = {
+                    let effective = bridge_runtime.effective_dispatcher(&active_dispatcher);
                     let mut mod_ctx = PipelineModContext {
                         automod: &mut automod,
                         storage: &ctx.storage,
-                        dispatcher: active_dispatcher.as_ref(),
+                        dispatcher: effective,
                         bus: &ctx.bus,
                         session_id: ctx.bus.session_id(),
                         session_started_at,
@@ -1072,7 +1105,10 @@ async fn run_command_router(
                     };
                     run_automod_pipeline(&mut mod_ctx, enriched).await
                 };
-                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                sync_breaker_snapshot(
+                    bridge_runtime.effective_dispatcher(&active_dispatcher),
+                    &ctx.status,
+                );
 
                 // Stage 6: Automation Rule Engine
                 let actions = rule_engine.evaluate(
@@ -1124,751 +1160,33 @@ async fn run_command_router(
                 let Some(cmd) = cmd_opt else {
                     break;
                 };
-                match cmd {
-                    CoreCommand::ConnectTikTok { room_handle } => {
-                        if let Some(prev) = active_ingest_cancel.take() {
-                            prev.cancel();
-                        }
-                        let ingest_cancel = ctx.cancel.child_token();
-                        active_ingest_cancel = Some(ingest_cancel.clone());
-                        active_room_handle = room_handle.clone();
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.active_room_handle = Some(room_handle.clone());
-                        }
-
-                        let ev_tx = ingest_tx.clone();
-                        let st_tx = state_tx.clone();
-                        let api_key = ctx
-                            .signer_api_key
-                            .as_ref()
-                            .filter(|k| !k.is_empty())
-                            .map(|k| Zeroizing::new(k.as_str().to_owned()));
-
-                        if ctx.custom_signer.is_none()
-                            && ctx.signer_mode == TikTokSignerMode::PythonBridge
-                        {
-                            let script_path = resolve_python_bridge_script(&ctx.paths);
-                            let bridge_config = PythonBridgeConfig {
-                                script_path,
-                                python_executable: None,
-                                session_id: active_tiktok_creds
-                                    .as_ref()
-                                    .filter(|c| !c.is_empty())
-                                    .map(TikTokCredentials::to_combined_zeroizing),
-                                api_key,
-                            };
-                            let (b_tx, b_rx) = mpsc::channel::<BridgeOutboundRequest>(32);
-                            if let Ok(mut guard) = bridge_action_tx.write() {
-                                *guard = Some(b_tx);
-                            }
-                            let bridge_slot = Arc::clone(&bridge_action_tx);
-                            if let Some(dispatcher) = &active_dispatcher {
-                                let session = IngestSession::new_authenticated(
-                                    ctx.ingest_config.clone(),
-                                    Arc::clone(dispatcher),
-                                );
-                                child_tasks.spawn(async move {
-                                    session
-                                        .run_python_bridge_with_actions(
-                                            room_handle,
-                                            bridge_config,
-                                            ev_tx,
-                                            st_tx,
-                                            b_rx,
-                                            ingest_cancel,
-                                        )
-                                        .await;
-                                    if let Ok(mut guard) = bridge_slot.write() {
-                                        *guard = None;
-                                    }
-                                });
-                            } else {
-                                if let Ok(mut guard) = bridge_action_tx.write() {
-                                    *guard = None;
-                                }
-                                let session = IngestSession::new_read_only(ctx.ingest_config.clone());
-                                child_tasks.spawn(async move {
-                                    session
-                                        .run_python_bridge(
-                                            room_handle,
-                                            bridge_config,
-                                            ev_tx,
-                                            st_tx,
-                                            ingest_cancel,
-                                        )
-                                        .await;
-                                });
-                            }
-                        } else {
-                            if let Ok(mut guard) = bridge_action_tx.write() {
-                                *guard = None;
-                            }
-                            let signer: Arc<dyn SignatureProvider> = ctx
-                                .custom_signer
-                                .clone()
-                                .unwrap_or_else(|| {
-                                    let cookies = active_tiktok_creds.as_ref().map(|c| {
-                                        AuthSessionCookies::new(
-                                            c.session_id.clone(),
-                                            c.tt_target_idc.clone(),
-                                        )
-                                    });
-                                    match ctx.signer_mode {
-                                        TikTokSignerMode::DirectLocal => {
-                                            Arc::new(DirectLocalProvider::new(cookies))
-                                        }
-                                        TikTokSignerMode::EulerStream => Arc::new(
-                                            EulerStreamProvider::new(
-                                                ctx.signer_url.clone(),
-                                                api_key,
-                                            )
-                                            .with_session_cookies(cookies),
-                                        ),
-                                        TikTokSignerMode::CustomSigner => {
-                                            Arc::new(CustomSignerProvider::new(
-                                                ctx.signer_url.clone(),
-                                                api_key,
-                                            ))
-                                        }
-                                        TikTokSignerMode::PythonBridge => {
-                                            unreachable!("handled by PythonBridge branch above")
-                                        }
-                                    }
-                                });
-                            if let Some(dispatcher) = &active_dispatcher {
-                                let session = IngestSession::new_authenticated(
-                                    ctx.ingest_config.clone(),
-                                    Arc::clone(dispatcher),
-                                );
-                                child_tasks.spawn(async move {
-                                    session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
-                                });
-                            } else {
-                                let session = IngestSession::new_read_only(ctx.ingest_config.clone());
-                                child_tasks.spawn(async move {
-                                    session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
-                                });
-                            }
-                        }
-                    }
-                    CoreCommand::DisconnectTikTok => {
-                        if let Some(prev) = active_ingest_cancel.take() {
-                            prev.cancel();
-                        }
-                        if let Ok(mut guard) = bridge_action_tx.write() {
-                            *guard = None;
-                        }
-                        active_room_id = None;
-                        let _ = state_tx.send(ConnectionState::Disconnected);
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.connection_state = ConnectionState::Disconnected;
-                            guard.active_room_id = None;
-                        }
-                    }
-                    CoreCommand::UpdateSignerUrl { signer_url } => {
-                        ctx.signer_url = signer_url.clone();
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.signer_url = signer_url;
-                        }
-                    }
-                    CoreCommand::UpdateSignerSettings { mode, signer_url } => {
-                        ctx.signer_mode = mode;
-                        ctx.signer_url = signer_url.clone();
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.signer_mode = mode;
-                            guard.signer_url = signer_url.clone();
-                        }
-                        if ctx.storage.mode() == StorageMode::ReadWrite {
-                            let config_path = ctx.paths.config_path();
-                            let mut persisted: AppConfig =
-                                load_or_default_toml(&config_path).unwrap_or_default();
-                            persisted.signer_mode = mode;
-                            persisted.signer_url = signer_url;
-                            if let Err(err) = write_toml_atomic(&config_path, &persisted) {
-                                warn!(
-                                    error = %err,
-                                    "Failed persisting updated signer settings to config.toml"
-                                );
-                            }
-                        }
-                    }
-                    CoreCommand::UpdateViewerNotes { user_id, notes } => {
-                        if let Err(err) = ctx.storage.update_viewer_notes(user_id, notes).await {
-                            warn!(error = %err, "Failed updating viewer notes");
-                        }
-                    }
-                    CoreCommand::AddViewerTag { user_id, tag } => {
-                        if let Err(err) = ctx.storage.add_viewer_tag(user_id, tag, TagSource::Manual).await {
-                            warn!(error = %err, "Failed adding manual viewer tag");
-                        } else if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
-                            && let Ok(mut guard) = ctx.crm_cache.write()
-                        {
-                            *guard = rows;
-                        }
-                    }
-                    CoreCommand::RemoveViewerTag { user_id, tag } => {
-                        if let Err(err) = ctx.storage.remove_viewer_tag(user_id, tag).await {
-                            warn!(error = %err, "Failed removing viewer tag");
-                        } else if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
-                            && let Ok(mut guard) = ctx.crm_cache.write()
-                        {
-                            *guard = rows;
-                        }
-                    }
-                    CoreCommand::QueryViewers { query } => {
-                        last_crm_query = query.clone();
-                        match ctx.storage.query_viewers(query).await {
-                            Ok(rows) => {
-                                if let Ok(mut guard) = ctx.crm_cache.write() {
-                                    *guard = rows;
-                                }
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "Viewer CRM query failed");
-                            }
-                        }
-                    }
-                    CoreCommand::EmitSynthetic { kind } => {
-                        for payload in emitter.generate(kind) {
-                            let is_crm_event = is_crm_mutating_event(&payload);
-                            let enriched = enrich_event_with_crm(
-                                &ctx.storage,
-                                ctx.bus.session_id(),
-                                &active_room_handle,
-                                EventSource::Synthetic,
-                                &ctx.auto_tags,
-                                payload,
-                            )
-                            .await;
-                            if is_crm_event {
-                                crm_cache_dirty = true;
-                            }
-                            let processed = {
-                                let mut mod_ctx = PipelineModContext {
-                                    automod: &mut automod,
-                                    storage: &ctx.storage,
-                                    dispatcher: active_dispatcher.as_ref(),
-                                    bus: &ctx.bus,
-                                    session_id: ctx.bus.session_id(),
-                                    session_started_at,
-                                    room_id: active_room_id.as_deref(),
-                                    source: EventSource::Synthetic,
-                                    troll_strike_threshold: ctx.auto_tags.troll_strike_threshold,
-                                };
-                                run_automod_pipeline(&mut mod_ctx, enriched).await
-                            };
-                            sync_breaker_snapshot(&active_dispatcher, &ctx.status);
-                            // Stage 6: Automation Rule Engine on synthetic events
-                            let actions = rule_engine.evaluate(
-                                &processed,
-                                profile_engine.active_profile_id(),
-                                Utc::now(),
-                            );
-                            sync_rule_executions(&rule_engine, &ctx.rule_executions_cache);
-                            dispatch_rule_actions(
-                                actions,
-                                active_obs_cmd_tx.as_ref(),
-                                &ctx.audio,
-                                addons_handle.as_ref(),
-                                &ctx.bus,
-                                &ctx.cancel,
-                            )
-                            .await;
-                            ctx.bus.emit(EventSource::Synthetic, processed);
-                        }
-                    }
-                    CoreCommand::StartRecording { room_handle } => {
-                        if ctx.storage.mode() == StorageMode::ReadOnlyDegraded {
-                            ctx.bus.emit(
-                                EventSource::Synthetic,
-                                CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                    subsystem: HealthSubsystem::Storage,
-                                    severity: HealthSeverity::Warn,
-                                    code: "RECORDING_BLOCKED_READ_ONLY".to_owned(),
-                                    message: "Cannot start session recording while storage is read-only.".to_owned(),
-                                })),
-                            );
-                            continue;
-                        }
-                        if let Some(existing) = recorder.take() {
-                            let _ = existing.finish().await;
-                        }
-                        match SessionRecorder::start(&ctx.paths.sessions_dir(), ctx.bus.session_id(), room_handle).await {
-                            Ok(new_rec) => {
-                                let file_path = new_rec.file_path().to_path_buf();
-                                info!(path = %file_path.display(), "Session recording started");
-                                if let Ok(mut guard) = ctx.status.write() {
-                                    guard.recording_path = Some(file_path.clone());
-                                    guard.recorded_events = 0;
-                                }
-                                recorder = Some(new_rec);
-                                ctx.bus.emit(
-                                    EventSource::Synthetic,
-                                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                        subsystem: HealthSubsystem::Storage,
-                                        severity: HealthSeverity::Info,
-                                        code: "RECORDING_STARTED".to_owned(),
-                                        message: format!("Recording session to '{}'", file_path.display()),
-                                    })),
-                                );
-                            }
-                            Err(err) => {
-                                error!(error = %err, "Failed to start session recording");
-                                ctx.bus.emit(
-                                    EventSource::Synthetic,
-                                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                        subsystem: HealthSubsystem::Storage,
-                                        severity: HealthSeverity::Warn,
-                                        code: "RECORDING_START_FAILED".to_owned(),
-                                        message: err.to_string(),
-                                    })),
-                                );
-                            }
-                        }
-                    }
-                    CoreCommand::StopRecording => {
-                        if let Some(active) = recorder.take() {
-                            match active.finish().await {
-                                Ok((path, count)) => {
-                                    info!(path = %path.display(), count, "Session recording finished");
-                                    if let Ok(mut guard) = ctx.status.write() {
-                                        guard.recording_path = None;
-                                        guard.recorded_events = count;
-                                    }
-                                    ctx.bus.emit(
-                                        EventSource::Synthetic,
-                                        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::Storage,
-                                            severity: HealthSeverity::Info,
-                                            code: "RECORDING_STOPPED".to_owned(),
-                                            message: format!("Saved {count} events to '{}'", path.display()),
-                                        })),
-                                    );
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "Failed flushing session recording");
-                                }
-                            }
-                        }
-                    }
-                    CoreCommand::StartReplay { file_path, speed_multiplier } => {
-                        if let Some(prev_cancel) = active_replay_cancel.take() {
-                            prev_cancel.cancel();
-                        }
-                        let replay_cancel = ctx.cancel.child_token();
-                        active_replay_cancel = Some(replay_cancel.clone());
-
-                        let path = PathBuf::from(file_path);
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.replaying_path = Some(path.clone());
-                        }
-                        if let Some(host) = &overlay_handle {
-                            host.set_session_source(OverlaySessionSource::Replay);
-                        }
-
-                        let bus_clone = ctx.bus.clone();
-                        let status_clone = Arc::clone(&ctx.status);
-                        let overlay_clone = overlay_handle.clone();
-                        child_tasks.spawn(async move {
-                            match SessionReplayer::replay_file(&path, speed_multiplier, &bus_clone, replay_cancel).await {
-                                Ok(summary) => {
-                                    bus_clone.emit(
-                                        EventSource::Synthetic,
-                                        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::EventBus,
-                                            severity: HealthSeverity::Info,
-                                            code: if summary.cancelled { "REPLAY_CANCELLED" } else { "REPLAY_COMPLETED" }.to_owned(),
-                                            message: format!("Replayed {} events from '{}'", summary.emitted_events, path.display()),
-                                        })),
-                                    );
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "Session replay failed");
-                                    bus_clone.emit(
-                                        EventSource::Synthetic,
-                                        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::EventBus,
-                                            severity: HealthSeverity::Warn,
-                                            code: "REPLAY_FAILED".to_owned(),
-                                            message: err.to_string(),
-                                        })),
-                                    );
-                                }
-                            }
-                            if let Ok(mut guard) = status_clone.write() {
-                                guard.replaying_path = None;
-                            }
-                            if let Some(host) = &overlay_clone {
-                                let is_live = status_clone.read().is_ok_and(|g| {
-                                    matches!(g.connection_state, ConnectionState::Connected { .. })
-                                });
-                                host.set_session_source(if is_live {
-                                    OverlaySessionSource::Live
-                                } else {
-                                    OverlaySessionSource::Idle
-                                });
-                            }
-                        });
-                    }
-                    CoreCommand::StopReplay => {
-                        if let Some(prev_cancel) = active_replay_cancel.take() {
-                            prev_cancel.cancel();
-                        }
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.replaying_path = None;
-                        }
-                        if let Some(host) = &overlay_handle {
-                            let is_live = ctx.status.read().is_ok_and(|g| {
-                                matches!(g.connection_state, ConnectionState::Connected { .. })
-                            });
-                            host.set_session_source(if is_live {
-                                OverlaySessionSource::Live
-                            } else {
-                                OverlaySessionSource::Idle
-                            });
-                        }
-                    }
-                    CoreCommand::UndoModerationAction { audit_id } => {
-                        match ctx.storage.get_moderation_audit_entry(audit_id).await {
-                            Ok(Some(entry)) => {
-                                if let Err(err) = ctx.storage.mark_moderation_undone(audit_id).await {
-                                    warn!(error = %err, %audit_id, "Failed marking moderation audit undone");
-                                    continue;
-                                }
-                                // If undoing a mute while authenticated, also send remote UnmuteUser.
-                                if entry.action == ModerationActionKind::Mute
-                                    && let Some(dispatcher) = &active_dispatcher
-                                    && let Err(err) = dispatcher
-                                        .dispatch(
-                                            active_room_id.as_deref(),
-                                            OutboundAction::UnmuteUser {
-                                                target_user_id: entry.target_user_id.clone(),
-                                            },
-                                        )
-                                        .await
-                                {
-                                    warn!(error = %err, "Remote unmute failed during UndoModerationAction");
-                                }
-                                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
-                                ctx.bus.emit(
-                                    EventSource::Synthetic,
-                                    CoreEvent::ModerationAction(Box::new(ModerationActionEvent {
-                                        audit_id,
-                                        actor_user_id: "streamer:local".to_owned(),
-                                        actor_type: ModerationActorType::StreamerUi,
-                                        target_user_id: entry.target_user_id,
-                                        action: ModerationActionKind::Unmute,
-                                        duration_sec: None,
-                                        reason: format!("Undid audit {audit_id}"),
-                                        status: ModerationStatus::Undone,
-                                    })),
-                                );
-                            }
-                            Ok(None) => {
-                                warn!(%audit_id, "UndoModerationAction: audit entry not found");
-                            }
-                            Err(err) => {
-                                warn!(error = %err, %audit_id, "UndoModerationAction lookup failed");
-                            }
-                        }
-                    }
-                    CoreCommand::ResetCircuitBreaker => {
-                        if let Some(dispatcher) = &active_dispatcher {
-                            dispatcher.manual_reset_circuit_breaker().await;
-                            sync_breaker_snapshot(&active_dispatcher, &ctx.status);
-                        } else if let Ok(mut guard) = ctx.status.write() {
-                            guard.circuit_breaker_state = CircuitBreakerState::Closed;
-                        }
-                    }
-                    CoreCommand::UpdateAutoModConfig { config } => {
-                        let new_mode = config.mode;
-                        automod.update_config(*config);
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.automod_mode = new_mode;
-                        }
-                    }
-                    CoreCommand::UpdateCustomCommands { commands } => {
-                        automod.update_custom_commands(commands);
-                    }
-                    CoreCommand::SetLocalModWhitelist { user_id, whitelisted } => {
-                        if let Err(err) = ctx
-                            .storage
-                            .set_local_mod_whitelisted(user_id, whitelisted)
-                            .await
-                        {
-                            warn!(error = %err, "Failed toggling local mod whitelist");
-                        } else if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
-                            && let Ok(mut guard) = ctx.crm_cache.write()
-                        {
-                            *guard = rows;
-                        }
-                    }
-                    CoreCommand::SendChatMessage { text } => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let (status, err_detail) = execute_outbound_or_block(
-                            active_dispatcher.as_ref(),
-                            active_room_id.as_deref(),
-                            EventSource::Live,
-                            OutboundAction::SendChat {
-                                text: trimmed.to_owned(),
-                                is_mod_priority: true,
-                            },
-                        )
-                        .await;
-                        sync_breaker_snapshot(&active_dispatcher, &ctx.status);
-                        if status == ModerationStatus::Failed {
-                            ctx.bus.emit(
-                                EventSource::Synthetic,
-                                CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                    subsystem: HealthSubsystem::RateLimiter,
-                                    severity: HealthSeverity::Warn,
-                                    code: "SEND_CHAT_BLOCKED".to_owned(),
-                                    message: err_detail
-                                        .unwrap_or_else(|| "Outbound chat send failed".to_owned()),
-                                })),
-                            );
-                        }
-                    }
-                    CoreCommand::ManualModerationAction {
-                        target_user_id,
-                        action,
-                        duration_sec,
-                        reason,
-                    } => {
-                        let outbound = match action {
-                            ModerationActionKind::Mute => Some(OutboundAction::MuteUser {
-                                target_user_id: target_user_id.clone(),
-                                duration_sec: duration_sec.unwrap_or(300),
-                            }),
-                            ModerationActionKind::Unmute => Some(OutboundAction::UnmuteUser {
-                                target_user_id: target_user_id.clone(),
-                            }),
-                            ModerationActionKind::Ban => Some(OutboundAction::BanUser {
-                                target_user_id: target_user_id.clone(),
-                            }),
-                            ModerationActionKind::Clear
-                            | ModerationActionKind::Flag
-                            | ModerationActionKind::DryRun => None,
-                        };
-                        let (status, error_detail) = match outbound {
-                            Some(act) => {
-                                execute_outbound_or_block(
-                                    active_dispatcher.as_ref(),
-                                    active_room_id.as_deref(),
-                                    EventSource::Live,
-                                    act,
-                                )
-                                .await
-                            }
-                            None => (ModerationStatus::Applied, None),
-                        };
-                        sync_breaker_snapshot(&active_dispatcher, &ctx.status);
-                        record_and_emit_moderation(
-                            &ctx.storage,
-                            &ctx.bus,
-                            ctx.bus.session_id(),
-                            EventSource::Live,
-                            ctx.auto_tags.troll_strike_threshold,
-                            ModerationRecordInput {
-                                actor_user_id: "streamer:local".to_owned(),
-                                actor_type: ModerationActorType::StreamerUi,
-                                target_user_id,
-                                action,
-                                duration_sec,
-                                reason,
-                                trigger_message_id: None,
-                                status,
-                                error_detail,
-                            },
-                        )
-                        .await;
-                    }
-                    CoreCommand::DisableAuthenticatedSession => {
-                        active_dispatcher = None;
-                        active_tiktok_creds = None;
-                        if let Ok(mut guard) = ctx.status.write() {
-                            guard.auth_mode = AuthSessionMode::ReadOnly;
-                            guard.circuit_breaker_state = CircuitBreakerState::Closed;
-                        }
-                        ctx.bus.emit(
-                            EventSource::Synthetic,
-                            CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                subsystem: HealthSubsystem::TikTokIngest,
-                                severity: HealthSeverity::Info,
-                                code: "AUTH_MODE_DISABLED".to_owned(),
-                                message: "Reverted to Read-Only ingestion mode.".to_owned(),
-                            })),
-                        );
-                    }
-                    CoreCommand::ConnectObs { host, port } => {
-                        if let Some(prev) = active_obs_cancel.take() {
-                            prev.cancel();
-                        }
-                        let obs_cancel = ctx.cancel.child_token();
-                        active_obs_cancel = Some(obs_cancel.clone());
-                        let (cmd_tx, cmd_rx) = mpsc::channel(OBS_CMD_CHANNEL_CAPACITY);
-                        active_obs_cmd_tx = Some(cmd_tx);
-                        // Load password from OS keyring if available (never from config.toml).
-                        let password = OsKeyringStore::default()
-                            .load_obs_password()
-                            .ok()
-                            .flatten()
-                            .map(|p| Zeroizing::new(p.as_str().to_owned()));
-                        let cfg = ObsClientConfig {
-                            host,
-                            port,
-                            password,
-                            telemetry_interval: Duration::from_secs(1),
-                        };
-                        let snap = Arc::clone(&ctx.obs_snapshot);
-                        let ev_tx = obs_event_tx.clone();
-                        child_tasks.spawn(async move {
-                            ObsClient::run(cfg, cmd_rx, snap, ev_tx, obs_cancel).await;
-                        });
-                    }
-                    CoreCommand::DisconnectObs => {
-                        if let Some(prev) = active_obs_cancel.take() {
-                            prev.cancel();
-                        }
-                        active_obs_cmd_tx = None;
-                        if let Ok(mut guard) = ctx.obs_snapshot.write() {
-                            guard.connection_state = ObsConnectionState::Disconnected;
-                        }
-                    }
-                    CoreCommand::ObsControl { command } => {
-                        if let Some(tx) = &active_obs_cmd_tx {
-                            if tx.send(command).await.is_err() {
-                                warn!("OBS command channel closed");
-                            }
-                        } else {
-                            warn!("Ignored ObsControl command while OBS is disconnected");
-                        }
-                    }
-                    CoreCommand::UpdateAudioAlias { alias, binding } => {
-                        ctx.audio.update_alias(alias.clone(), binding.clone());
-                        ctx.os_bindings.audio_aliases.insert(alias, binding);
-                        if ctx.storage.mode() == StorageMode::ReadWrite {
-                            let _ = write_toml_atomic(&ctx.paths.os_bindings_path(), &ctx.os_bindings);
-                        }
-                    }
-                    CoreCommand::RefreshAudioDevices => {
-                        ctx.audio.refresh_devices_and_voices();
-                    }
-                    CoreCommand::TtsSpeak {
-                        alias,
-                        voice,
-                        text,
-                        priority,
-                    } => {
-                        let _ = ctx.audio.enqueue_tts(alias, voice, &text, priority);
-                    }
-                    CoreCommand::TtsSkipCurrent => {
-                        ctx.audio.skip_current();
-                    }
-                    CoreCommand::TtsFlushQueue => {
-                        let _ = ctx.audio.flush_queue();
-                    }
-                    CoreCommand::TtsToggleMute => {
-                        let _ = ctx.audio.toggle_mute();
-                    }
-                    CoreCommand::TtsSetDefaultVoice { voice } => {
-                        ctx.audio.set_default_voice(voice);
-                    }
-                    CoreCommand::PlaySfx {
-                        alias,
-                        file,
-                        volume,
-                    } => {
-                        let _ = ctx.audio.play_sfx(alias, &file, volume);
-                    }
-                    CoreCommand::SaveRules { rules } => {
-                        rule_engine.replace_rules(rules.clone());
-                        if let Ok(mut guard) = ctx.rules_cache.write() {
-                            *guard = rules.clone();
-                        }
-                        if ctx.storage.mode() == StorageMode::ReadWrite {
-                            let file = RulesFile { rules };
-                            if let Err(err) = write_toml_atomic(&ctx.paths.rules_path(), &file) {
-                                warn!(error = %err, "Failed persisting ./data/rules.toml");
-                            }
-                        }
-                    }
-                    CoreCommand::ToggleRule { rule_id, enabled } => {
-                        if rule_engine.set_rule_enabled(&rule_id, enabled) {
-                            let rules = rule_engine.rules().to_vec();
-                            if let Ok(mut guard) = ctx.rules_cache.write() {
-                                *guard = rules.clone();
-                            }
-                            if ctx.storage.mode() == StorageMode::ReadWrite {
-                                let _ = write_toml_atomic(
-                                    &ctx.paths.rules_path(),
-                                    &RulesFile { rules },
-                                );
-                            }
-                        }
-                    }
-                    CoreCommand::TestRule { rule_id } => {
-                        let actions = rule_engine.test_rule(&rule_id, Utc::now());
-                        sync_rule_executions(&rule_engine, &ctx.rule_executions_cache);
-                        dispatch_rule_actions(
-                            actions,
-                            active_obs_cmd_tx.as_ref(),
-                            &ctx.audio,
-                            addons_handle.as_ref(),
-                            &ctx.bus,
-                            &ctx.cancel,
-                        )
-                        .await;
-                    }
-                    CoreCommand::SetActiveProfile { profile_id } => {
-                        if let Some(ev) = profile_engine.set_active_profile_manual(&profile_id) {
-                            sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
-                            emit_profile_switch(&ctx.bus, &ev);
-                            if let Some(sup) = &addons_handle {
-                                sup.sync_profile_addons(ev.desired_addons);
-                            }
-                        }
-                    }
-                    CoreCommand::SetProfileManualLock { locked } => {
-                        profile_engine.set_manual_lock(locked);
-                        sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
-                    }
-                    CoreCommand::UpdateContextProfiles { profiles } => {
-                        profile_engine.update_profiles(profiles);
-                        sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
-                    }
-                    CoreCommand::EnableAddon { addon_id } => {
-                        if let Some(sup) = &addons_handle {
-                            sup.enable_addon(addon_id);
-                        }
-                    }
-                    CoreCommand::DisableAddon { addon_id } => {
-                        if let Some(sup) = &addons_handle {
-                            sup.disable_addon(addon_id);
-                        }
-                    }
-                    CoreCommand::RestartAddon { addon_id } => {
-                        if let Some(sup) = &addons_handle {
-                            sup.restart_addon(addon_id);
-                        }
-                    }
-                    CoreCommand::RefreshAddons => {
-                        if let Some(sup) = &addons_handle {
-                            sup.refresh_addons();
-                        }
-                    }
-                    CoreCommand::UpdateAddonSettings { addon_id, settings } => {
-                        if let Some(sup) = &addons_handle {
-                            sup.update_settings(addon_id, settings);
-                        }
-                    }
-                    CoreCommand::Shutdown => {
-                        ctx.cancel.cancel();
-                        break;
-                    }
+                let mut router_state = RouterState {
+                    ctx: &mut ctx,
+                    emitter: &mut emitter,
+                    automod: &mut automod,
+                    rule_engine: &mut rule_engine,
+                    profile_engine: &mut profile_engine,
+                    recorder: &mut recorder,
+                    active_replay_cancel: &mut active_replay_cancel,
+                    active_ingest_cancel: &mut active_ingest_cancel,
+                    active_tiktok_creds: &mut active_tiktok_creds,
+                    active_dispatcher: &mut active_dispatcher,
+                    bridge_runtime: &bridge_runtime,
+                    active_obs_cancel: &mut active_obs_cancel,
+                    active_obs_cmd_tx: &mut active_obs_cmd_tx,
+                    child_tasks: &mut child_tasks,
+                    ingest_tx: &ingest_tx,
+                    obs_event_tx: &obs_event_tx,
+                    state_tx: &state_tx,
+                    active_room_handle: &mut active_room_handle,
+                    active_room_id: &mut active_room_id,
+                    crm_sync: &mut crm_sync,
+                    overlay_handle: &overlay_handle,
+                    addons_handle: &addons_handle,
+                    session_started_at,
+                };
+                if handle_core_command(&mut router_state, cmd).await {
+                    break;
                 }
             }
             _ = child_tasks.join_next(), if !child_tasks.is_empty() => {}
@@ -1890,202 +1208,12 @@ async fn run_command_router(
     while child_tasks.join_next().await.is_some() {}
 }
 
-fn is_crm_mutating_event(event: &CoreEvent) -> bool {
-    matches!(
-        event,
-        CoreEvent::Chat(_)
-            | CoreEvent::Gift(_)
-            | CoreEvent::Follow(_)
-            | CoreEvent::LikeBatch(_)
-            | CoreEvent::Join(_)
-            | CoreEvent::Share(_)
-    )
-}
-
-fn sync_breaker_snapshot(
-    dispatcher: &Option<Arc<ActionDispatcher>>,
-    status: &Arc<RwLock<CoreStatusSnapshot>>,
-) {
-    let cb_state = dispatcher
-        .as_ref()
-        .map_or(CircuitBreakerState::Closed, |d| d.circuit_breaker_state());
-    if let Ok(mut guard) = status.write() {
-        guard.circuit_breaker_state = cb_state;
-    }
-}
-
-fn sync_profile_snapshot(
-    profile_engine: &ProfileEngine,
-    snapshot: &Arc<RwLock<ProfileStateSnapshot>>,
-) {
-    if let Ok(mut guard) = snapshot.write() {
-        *guard = profile_engine.snapshot();
-    }
-}
-
-fn sync_rule_executions(
-    rule_engine: &RuleEngine,
-    cache: &Arc<RwLock<Vec<RuleExecutionRecord>>>,
-) {
-    if let Ok(mut guard) = cache.write() {
-        *guard = rule_engine.recent_executions();
-    }
-}
-
-fn emit_profile_switch(bus: &EventBus, ev: &crate::profiles::ProfileSwitchEvent) {
-    info!(
-        profile = %ev.profile_id,
-        layout = %ev.layout_name,
-        reason = %ev.reason,
-        "Context-Aware Profile switched atomically"
-    );
-    bus.emit(
-        EventSource::Synthetic,
-        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-            subsystem: HealthSubsystem::ProfileEngine,
-            severity: HealthSeverity::Info,
-            code: "PROFILE_SWITCHED".to_owned(),
-            message: format!(
-                "Switched profile to '{}' (layout '{}'): {}",
-                ev.profile_id, ev.layout_name, ev.reason
-            ),
-        })),
-    );
-}
-
-async fn dispatch_rule_actions(
-    actions: Vec<DispatchedRuleAction>,
-    obs_cmd_tx: Option<&mpsc::Sender<ObsCommand>>,
-    audio: &AudioTtsHandle,
-    addons: Option<&AddonSupervisorHandle>,
-    bus: &EventBus,
-    cancel: &CancellationToken,
-) {
-    for item in actions {
-        match item.action {
-            RuleAction::TtsSpeak {
-                alias,
-                voice,
-                template,
-                priority,
-            } => {
-                let _ = audio.enqueue_tts(alias, voice, &template, priority);
-            }
-            RuleAction::AudioPlaySfx {
-                alias,
-                file,
-                volume,
-            } => {
-                let _ = audio.play_sfx(alias, &file, volume);
-            }
-            RuleAction::ObsSwitchScene { scene } => {
-                if let Some(tx) = obs_cmd_tx {
-                    let _ = tx
-                        .send(ObsCommand::SetCurrentProgramScene { scene_name: scene })
-                        .await;
-                }
-            }
-            RuleAction::ObsToggleSource {
-                scene,
-                source,
-                visible,
-                auto_revert_sec,
-            } => {
-                if let Some(tx) = obs_cmd_tx {
-                    let _ = tx
-                        .send(ObsCommand::SetSceneItemEnabled {
-                            scene_name: scene.clone(),
-                            source_name: source.clone(),
-                            enabled: visible,
-                        })
-                        .await;
-                    if let Some(secs) = auto_revert_sec
-                        && secs > 0
-                    {
-                        drop(schedule_obs_source_auto_revert(
-                            Duration::from_secs(secs),
-                            tx.clone(),
-                            scene,
-                            source,
-                            visible,
-                            cancel.child_token(),
-                        ));
-                    }
-                }
-            }
-            RuleAction::ObsSetMute { input, muted } => {
-                if let Some(tx) = obs_cmd_tx {
-                    let _ = tx
-                        .send(ObsCommand::SetInputMute {
-                            input_name: input,
-                            muted,
-                        })
-                        .await;
-                }
-            }
-            RuleAction::AddonDispatch {
-                addon_id,
-                action,
-                params,
-            } => {
-                if let Some(sup) = addons {
-                    sup.dispatch_rule_action(
-                        addon_id.clone(),
-                        item.rule_id.clone(),
-                        action.clone(),
-                        params,
-                    );
-                    bus.emit(
-                        EventSource::Synthetic,
-                        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                            subsystem: HealthSubsystem::RuleEngine,
-                            severity: HealthSeverity::Info,
-                            code: "ADDON_DISPATCH_SENT".to_owned(),
-                            message: format!(
-                                "Rule '{}' dispatched '{addon_id}.{action}' over IPC.",
-                                item.rule_id
-                            ),
-                        })),
-                    );
-                } else {
-                    warn!(
-                        rule_id = %item.rule_id,
-                        addon_id = %addon_id,
-                        action = %action,
-                        "Addon Supervisor unavailable for rule addon_dispatch"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Resolves the path to `tiktok_bridge.py` in portable `./data/scripts/`,
-/// next to the executable, or in a development checkout's `./scripts/` directory.
-fn resolve_python_bridge_script(paths: &DataPaths) -> PathBuf {
-    let data_script = paths.python_bridge_script();
-    if data_script.is_file() {
-        return data_script;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        let sibling = exe_dir.join("scripts").join("tiktok_bridge.py");
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    let dev_script = PathBuf::from("scripts").join("tiktok_bridge.py");
-    if dev_script.is_file() {
-        return dev_script;
-    }
-    data_script
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use ttl_protocol::{SyntheticEventKind, ViewerSnapshot};
+    use ttl_protocol::{
+        ModerationActionKind, ModerationStatus, OutboundAction, SyntheticEventKind, ViewerSnapshot,
+    };
     use ttl_tiktok::MockActionTransport;
 
     use super::*;

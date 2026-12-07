@@ -3,12 +3,12 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::Client;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use ttl_protocol::{
     CircuitBreakerState, CoreEvent, HealthSeverity, HealthSubsystem, OutboundAction,
     SystemHealthEvent,
@@ -17,7 +17,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::circuit_breaker::{BreakerPermit, CircuitBreaker, TripSignal};
 use crate::error::ActionError;
-use crate::python_bridge::BridgeOutboundRequest;
 use crate::rate_limiter::{ActionClass, OutboundRateLimiter};
 use crate::signer::DEFAULT_BROWSER_USER_AGENT;
 
@@ -237,67 +236,6 @@ impl ActionTransport for HttpActionTransport {
         }
 
         Ok(())
-    }
-}
-
-/// Dynamic [`ActionTransport`] that routes outbound actions through an active
-/// `PythonBridge` subprocess when connected via `PythonBridge`, and falls back
-/// to native [`HttpActionTransport`] for `EulerStream` / `DirectLocal` sessions.
-#[derive(Debug)]
-pub struct HybridActionTransport {
-    http: HttpActionTransport,
-    bridge_tx: Arc<StdRwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>>,
-}
-
-impl HybridActionTransport {
-    /// Creates a new hybrid transport backed by `HttpActionTransport` and a shared
-    /// optional `PythonBridge` action channel.
-    #[must_use]
-    pub fn new(
-        cookies: AuthSessionCookies,
-        bridge_tx: Arc<StdRwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>>,
-    ) -> Self {
-        Self {
-            http: HttpActionTransport::new(cookies),
-            bridge_tx,
-        }
-    }
-}
-
-#[async_trait]
-impl ActionTransport for HybridActionTransport {
-    async fn execute(
-        &self,
-        room_id: Option<&str>,
-        action: &OutboundAction,
-    ) -> Result<(), ActionError> {
-        let active_bridge = self
-            .bridge_tx
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-
-        if let Some(tx) = active_bridge {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let req = BridgeOutboundRequest {
-                action: action.clone(),
-                reply_tx,
-            };
-            if tx.send(req).await.is_err() {
-                return Err(ActionError::Transport(
-                    "PythonBridge action channel closed".to_owned(),
-                ));
-            }
-            return match tokio::time::timeout(Duration::from_secs(12), reply_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(ActionError::Transport(
-                    "PythonBridge dropped outbound action response".to_owned(),
-                )),
-                Err(_) => Err(ActionError::Timeout),
-            };
-        }
-
-        self.http.execute(room_id, action).await
     }
 }
 

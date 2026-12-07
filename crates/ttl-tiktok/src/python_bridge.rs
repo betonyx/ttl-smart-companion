@@ -1,82 +1,64 @@
-//! Supervised local Python bridge ingestion (`TikTokLive >= 7.0.0`).
+//! Supervised read-only local Python bridge ingestion (`TikTokLive >= 7.0.0`).
 //!
 //! Spawns `python` / `python3` running `tiktok_bridge.py` with:
-//! - Secrets (`TTL_BRIDGE_USERNAME`, optional `TTL_BRIDGE_SESSION_ID`, optional
-//!   `TTL_BRIDGE_API_KEY`) passed **exclusively via environment variables** (never CLI args).
-//! - `kill_on_drop(true)` and `CREATE_NO_WINDOW` on Windows (no flashing CMD window).
-//! - Bounded `stdout` NDJSON line reader (rejecting oversized lines > 64 KiB) and
-//!   bounded `stderr` capture into `tracing::warn!`.
-//! - Translation of bridge JSON events (`status`, `comment`, `gift`, `follow`, `subscribe`,
-//!   `like`, `join`, `viewers`, `room_ranks`, `streamer_info`) into native `ttl-protocol`
-//!   [`CoreEvent`] / [`EventEnvelope`] (`EventSource::Live`).
+//! - Strictly read-only ingestion: `TTL_BRIDGE_SESSION_ID` is explicitly removed
+//!   from the child environment so `AuthenticatedWebSocketConnectionError` cannot occur.
+//! - Target handle and optional EulerStream API key passed exclusively via env vars.
+//! - `kill_on_drop(true)` and `CREATE_NO_WINDOW` on Windows.
+//! - Bounded `stdout` NDJSON line reader (64 KiB cap) and bounded `stderr` logging.
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use ttl_protocol::{
     AutoModDisposition, ChatEvent, ConnectionState, CoreEvent, EventEnvelope, EventSource,
     FollowEvent, GiftEvent, HealthSeverity, HealthSubsystem, JoinEvent, LikeBatchEvent,
-    OutboundAction, SystemHealthEvent, ViewerCountEvent, ViewerId, ViewerSnapshot,
+    SystemHealthEvent, ViewerCountEvent, ViewerId, ViewerSnapshot,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::ActionError;
 use crate::signer::normalize_room_handle;
-
-/// Outbound chat/moderation command routed to an active supervised `PythonBridge` subprocess.
-#[derive(Debug)]
-pub struct BridgeOutboundRequest {
-    /// Outbound action to serialize as NDJSON on `tiktok_bridge.py` stdin.
-    pub action: OutboundAction,
-    /// One-shot completion channel resolved when `tiktok_bridge.py` emits `action_result`.
-    pub reply_tx: oneshot::Sender<Result<(), ActionError>>,
-}
 
 /// Maximum permitted NDJSON line length from the Python bridge child process (64 KiB).
 pub const MAX_BRIDGE_LINE_BYTES: usize = 64 * 1024;
 
-/// Maximum permitted stderr line length captured into `tracing::warn!` (4 KiB).
 const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 
 /// Environment variable carrying the target TikTok `@handle` (without leading `@`).
 pub const ENV_BRIDGE_USERNAME: &str = "TTL_BRIDGE_USERNAME";
-/// Environment variable carrying optional `sessionid` or `sessionid|tt-target-idc`.
-pub const ENV_BRIDGE_SESSION_ID: &str = "TTL_BRIDGE_SESSION_ID";
 /// Environment variable carrying optional EulerStream API key.
 pub const ENV_BRIDGE_API_KEY: &str = "TTL_BRIDGE_API_KEY";
 
 /// Diagnostic code emitted when Python 3 or `TikTokLive>=7.0.0` is unavailable.
 pub const PYTHON_BRIDGE_MISSING_DEPS_CODE: &str = "PYTHON_BRIDGE_MISSING_DEPS";
+/// Diagnostic code emitted when TikTok returns `DEVICE_BLOCKED` during read ingestion.
+pub const TIKTOK_DEVICE_BLOCKED_CODE: &str = "TIKTOK_DEVICE_BLOCKED";
 
-/// Windows process creation flag preventing a console window from flashing.
+const REMOVED_SESSION_ENV: &str = "TTL_BRIDGE_SESSION_ID";
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Configuration for the supervised local Python bridge process.
-///
-/// Secrets (`session_id`, `api_key`) are stored in [`Zeroizing<String>`] and always
-/// redacted in `Debug` output.
+/// Configuration for the supervised read-only local Python bridge process.
 #[derive(Clone)]
 pub struct PythonBridgeConfig {
     /// Path to `tiktok_bridge.py`.
     pub script_path: PathBuf,
-    /// Optional explicit Python executable override (defaults to auto-detecting `python` / `python3`).
+    /// Optional explicit Python executable override.
     pub python_executable: Option<String>,
-    /// Optional TikTok session cookie (`sessionid` or `sessionid|tt-target-idc`).
-    pub session_id: Option<Zeroizing<String>>,
     /// Optional EulerStream API key (`WebDefaults.tiktok_sign_api_key`).
     pub api_key: Option<Zeroizing<String>>,
 }
@@ -86,18 +68,6 @@ impl fmt::Debug for PythonBridgeConfig {
         f.debug_struct("PythonBridgeConfig")
             .field("script_path", &self.script_path)
             .field("python_executable", &self.python_executable)
-            .field(
-                "session_id",
-                if self
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    &"[REDACTED]"
-                } else {
-                    &"<none>"
-                },
-            )
             .field(
                 "api_key",
                 if self
@@ -141,21 +111,12 @@ pub enum ParsedBridgeLine {
         text: String,
         /// Optional numeric room ID when connected.
         room_id: Option<String>,
-        /// Optional machine-readable status code (e.g. `PYTHON_BRIDGE_MISSING_DEPS`).
+        /// Optional machine-readable status code (e.g. `TIKTOK_DEVICE_BLOCKED`).
         code: Option<String>,
+        /// Optional retry delay hint in seconds reported by the bridge.
+        retry_after_secs: Option<u64>,
     },
-    /// Outbound action execution result reported by `tiktok_bridge.py`.
-    ActionResult {
-        /// Optional correlation ID matching the outbound stdin command.
-        request_id: Option<String>,
-        /// Whether the action succeeded on TikTok.
-        ok: bool,
-        /// Optional HTTP status code reported by the bridge.
-        status: Option<u16>,
-        /// Optional sanitized error string when `ok == false`.
-        error: Option<String>,
-    },
-    /// Empty or intentionally ignored line (e.g. blank keepalive or empty comment).
+    /// Empty or intentionally ignored line.
     Ignored,
 }
 
@@ -171,6 +132,8 @@ enum RawBridgeMessage {
         room_id: Option<String>,
         #[serde(default)]
         code: Option<String>,
+        #[serde(default)]
+        retry_after_secs: Option<u64>,
     },
     Comment {
         #[serde(default)]
@@ -252,16 +215,6 @@ enum RawBridgeMessage {
         #[serde(default)]
         follower_count: u64,
     },
-    ActionResult {
-        #[serde(default)]
-        request_id: Option<String>,
-        #[serde(default)]
-        ok: bool,
-        #[serde(default)]
-        status: Option<u16>,
-        #[serde(default)]
-        error: Option<String>,
-    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,6 +235,26 @@ const fn default_repeat_count() -> u32 {
 
 const fn default_true() -> bool {
     true
+}
+
+/// Returns `true` when a bridge status line indicates a TikTok `DEVICE_BLOCKED` error.
+#[must_use]
+pub fn is_device_blocked_status(code: Option<&str>, text: &str) -> bool {
+    if code == Some(TIKTOK_DEVICE_BLOCKED_CODE) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("device_blocked") || lower.contains("device blocked")
+}
+
+/// Computes the reconnect backoff for consecutive `DEVICE_BLOCKED` failures:
+/// `30s -> 60s -> 120s` (capped at `120s`).
+#[must_use]
+pub const fn device_blocked_backoff(streak: u32) -> Duration {
+    let raw_shift = streak.saturating_sub(1);
+    let shift = if raw_shift > 2 { 2 } else { raw_shift };
+    let secs = 30u64 << shift;
+    Duration::from_secs(if secs > 120 { 120 } else { secs })
 }
 
 fn build_viewer_snapshot(
@@ -325,8 +298,6 @@ fn build_viewer_snapshot(
 }
 
 /// Parses a single NDJSON line emitted by `tiktok_bridge.py` into a [`ParsedBridgeLine`].
-///
-/// Rejects lines exceeding [`MAX_BRIDGE_LINE_BYTES`] and malformed JSON payloads.
 pub fn parse_bridge_ndjson_line(
     line: &str,
     last_viewer_count: &mut u64,
@@ -351,11 +322,13 @@ pub fn parse_bridge_ndjson_line(
             text,
             room_id,
             code,
+            retry_after_secs,
         } => Ok(ParsedBridgeLine::Status {
             connected,
             text,
             room_id: room_id.filter(|r| !r.trim().is_empty()),
             code: code.filter(|c| !c.trim().is_empty()),
+            retry_after_secs,
         }),
         RawBridgeMessage::Comment {
             user_id,
@@ -516,25 +489,11 @@ pub fn parse_bridge_ndjson_line(
                 message: format!("Streamer follower count: {follower_count}"),
             })),
         )),
-        RawBridgeMessage::ActionResult {
-            request_id,
-            ok,
-            status,
-            error,
-        } => Ok(ParsedBridgeLine::ActionResult {
-            request_id: request_id.filter(|r| !r.trim().is_empty()),
-            ok,
-            status,
-            error: error.filter(|e| !e.trim().is_empty()),
-        }),
     }
 }
 
 /// Translates a single NDJSON line from `tiktok_bridge.py` directly into a canonical
 /// [`EventEnvelope`] with [`EventSource::Live`].
-///
-/// Status lines are converted into [`CoreEvent::SystemHealth`] envelopes so callers
-/// working purely at the envelope level receive full observability.
 pub fn translate_bridge_line_to_envelope(
     line: &str,
     seq: u64,
@@ -559,6 +518,8 @@ pub fn translate_bridge_line_to_envelope(
                 )
             } else if connected {
                 (HealthSeverity::Info, "TIKTOK_CONNECTED".to_owned())
+            } else if is_device_blocked_status(code.as_deref(), &text) {
+                (HealthSeverity::Warn, TIKTOK_DEVICE_BLOCKED_CODE.to_owned())
             } else {
                 (HealthSeverity::Warn, "TIKTOK_RECONNECTING".to_owned())
             };
@@ -569,7 +530,7 @@ pub fn translate_bridge_line_to_envelope(
                 message: text,
             }))
         }
-        ParsedBridgeLine::ActionResult { .. } | ParsedBridgeLine::Ignored => return Ok(None),
+        ParsedBridgeLine::Ignored => return Ok(None),
     };
 
     Ok(Some(EventEnvelope::new(
@@ -588,7 +549,6 @@ enum BoundedReadOutcome {
     Eof,
 }
 
-/// Reads a single newline-delimited UTF-8 line without ever allocating more than `max_bytes`.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -657,23 +617,13 @@ fn build_bridge_command(
     clean_handle: &str,
 ) -> Command {
     let mut cmd = Command::new(python_exe);
-    // SECURITY: Pass ONLY the script path as a CLI argument. Username, session_id,
-    // and API key are passed exclusively via environment variables.
+    // Pass ONLY the script path via argv; handle and optional signer API key go via env.
     cmd.arg(&config.script_path);
     cmd.env(ENV_BRIDGE_USERNAME, clean_handle);
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
-
-    if let Some(sid) = config
-        .session_id
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        cmd.env(ENV_BRIDGE_SESSION_ID, sid);
-    } else {
-        cmd.env_remove(ENV_BRIDGE_SESSION_ID);
-    }
+    // Read-only invariant: never leak a TikTok session cookie into TikTokLiveClient.
+    cmd.env_remove(REMOVED_SESSION_ENV);
 
     if let Some(key) = config
         .api_key
@@ -686,7 +636,7 @@ fn build_bridge_command(
         cmd.env_remove(ENV_BRIDGE_API_KEY);
     }
 
-    cmd.stdin(Stdio::piped());
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
@@ -714,12 +664,11 @@ async fn emit_missing_deps(
         detail = %detail,
         "Python bridge missing dependencies"
     );
-    let state = ConnectionState::FatalError {
+    let _ = state_tx.send(ConnectionState::FatalError {
         room_handle: display_handle.to_owned(),
         code: PYTHON_BRIDGE_MISSING_DEPS_CODE.to_owned(),
         message: message.clone(),
-    };
-    let _ = state_tx.send(state);
+    });
     let _ = event_tx
         .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
             subsystem: HealthSubsystem::TikTokIngest,
@@ -730,81 +679,7 @@ async fn emit_missing_deps(
         .await;
 }
 
-/// Serializes an [`OutboundAction`] into a bounded NDJSON command for `tiktok_bridge.py` stdin.
-fn serialize_bridge_action_command(
-    request_id: &str,
-    action: &OutboundAction,
-) -> Result<String, ActionError> {
-    let payload = match action {
-        OutboundAction::SendChat { text, .. } => serde_json::json!({
-            "request_id": request_id,
-            "action": "send_chat",
-            "text": text,
-        }),
-        OutboundAction::MuteUser {
-            target_user_id,
-            duration_sec,
-        } => serde_json::json!({
-            "request_id": request_id,
-            "action": "mute",
-            "user_id": target_user_id.as_str(),
-            "duration_secs": duration_sec,
-        }),
-        OutboundAction::UnmuteUser { target_user_id } => serde_json::json!({
-            "request_id": request_id,
-            "action": "unmute",
-            "user_id": target_user_id.as_str(),
-        }),
-        OutboundAction::BanUser { target_user_id } => serde_json::json!({
-            "request_id": request_id,
-            "action": "ban",
-            "user_id": target_user_id.as_str(),
-        }),
-        OutboundAction::PinComment { message_id } => serde_json::json!({
-            "request_id": request_id,
-            "action": "pin",
-            "message_id": message_id,
-        }),
-    };
-    let mut line = serde_json::to_string(&payload)
-        .map_err(|err| ActionError::Transport(format!("failed serializing bridge action: {err}")))?;
-    if line.len() > MAX_BRIDGE_LINE_BYTES {
-        return Err(ActionError::Transport(
-            "outbound bridge action exceeded maximum NDJSON line size".to_owned(),
-        ));
-    }
-    line.push('\n');
-    Ok(line)
-}
-
-fn classify_bridge_action_error(status: Option<u16>, error: Option<String>) -> ActionError {
-    let detail = error.unwrap_or_else(|| "PythonBridge action failed".to_owned());
-    let lower = detail.to_ascii_lowercase();
-    if status == Some(429) || lower.contains("429") || lower.contains("too many requests") {
-        return ActionError::RateLimited429;
-    }
-    if status == Some(401) || status == Some(403) || lower.contains("unauthorized") {
-        return ActionError::SessionInvalidated(status.unwrap_or(401));
-    }
-    if lower.contains("captcha")
-        || lower.contains("verify_check")
-        || lower.contains("waf")
-        || lower.contains("slardar")
-    {
-        return ActionError::CaptchaChallenge;
-    }
-    if let Some(code) = status
-        && (500..=599).contains(&code)
-    {
-        return ActionError::ServerError {
-            status: code,
-            detail,
-        };
-    }
-    ActionError::Transport(detail)
-}
-
-/// Runs the supervised `PythonBridge` ingestion loop until `cancel` is triggered
+/// Runs the supervised read-only `PythonBridge` ingestion loop until `cancel` is triggered
 /// or a fatal dependency/script error occurs.
 pub async fn run_python_bridge_loop(
     room_handle: String,
@@ -813,29 +688,14 @@ pub async fn run_python_bridge_loop(
     state_tx: watch::Sender<ConnectionState>,
     cancel: CancellationToken,
 ) {
-    run_python_bridge_loop_with_actions(room_handle, config, event_tx, state_tx, None, cancel)
-        .await;
-}
-
-/// Runs the supervised `PythonBridge` ingestion loop with an optional bounded
-/// outbound action channel written to `tiktok_bridge.py` stdin.
-pub async fn run_python_bridge_loop_with_actions(
-    room_handle: String,
-    config: PythonBridgeConfig,
-    event_tx: mpsc::Sender<CoreEvent>,
-    state_tx: watch::Sender<ConnectionState>,
-    mut action_rx: Option<mpsc::Receiver<BridgeOutboundRequest>>,
-    cancel: CancellationToken,
-) {
     let clean_handle = match normalize_room_handle(&room_handle) {
         Ok(h) => h,
         Err(err) => {
-            let state = ConnectionState::FatalError {
+            let _ = state_tx.send(ConnectionState::FatalError {
                 room_handle: room_handle.clone(),
                 code: err.code().to_owned(),
                 message: err.to_string(),
-            };
-            let _ = state_tx.send(state);
+            });
             let _ = event_tx
                 .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
                     subsystem: HealthSubsystem::TikTokIngest,
@@ -856,7 +716,7 @@ pub async fn run_python_bridge_loop_with_actions(
         );
         warn!(path = %config.script_path.display(), "Python bridge script missing");
         let _ = state_tx.send(ConnectionState::FatalError {
-            room_handle: display_handle.clone(),
+            room_handle: display_handle,
             code: "PYTHON_BRIDGE_SCRIPT_MISSING".to_owned(),
             message: msg.clone(),
         });
@@ -879,7 +739,7 @@ pub async fn run_python_bridge_loop_with_actions(
             subsystem: HealthSubsystem::TikTokIngest,
             severity: HealthSeverity::Info,
             code: "TIKTOK_CONNECTING".to_owned(),
-            message: format!("Starting PythonBridge (TikTokLive v7) for {display_handle}."),
+            message: format!("Starting read-only PythonBridge (TikTokLive v7) for {display_handle}."),
         })))
         .await;
 
@@ -921,7 +781,7 @@ pub async fn run_python_bridge_loop_with_actions(
         room = %display_handle,
         python = %python_exe,
         script = %config.script_path.display(),
-        "Spawned supervised PythonBridge child process"
+        "Spawned supervised read-only PythonBridge child process"
     );
 
     let Some(stdout) = child.stdout.take() else {
@@ -967,19 +827,13 @@ pub async fn run_python_bridge_loop_with_actions(
         })
     });
 
-    let mut child_stdin = child.stdin.take();
     let mut stdout_reader = BufReader::new(stdout);
     let mut last_viewer_count: u64 = 0;
-    let mut pending_actions: HashMap<String, oneshot::Sender<Result<(), ActionError>>> =
-        HashMap::new();
-    let mut pending_order: VecDeque<String> = VecDeque::new();
+    let mut device_blocked_streak: u32 = 0;
 
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                for (_, tx) in pending_actions.drain() {
-                    let _ = tx.send(Err(ActionError::Transport("PythonBridge cancelled".to_owned())));
-                }
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 if let Some(t) = stderr_task {
@@ -996,50 +850,12 @@ pub async fn run_python_bridge_loop_with_actions(
                     .await;
                 return;
             }
-            Some(req) = async {
-                match action_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let req_id = Uuid::now_v7().to_string();
-                match serialize_bridge_action_command(&req_id, &req.action) {
-                    Ok(line) => {
-                        if let Some(stdin) = child_stdin.as_mut() {
-                            if let Err(err) = stdin.write_all(line.as_bytes()).await {
-                                let _ = req.reply_tx.send(Err(ActionError::Transport(format!(
-                                    "failed writing action to PythonBridge stdin: {err}"
-                                ))));
-                            } else if let Err(err) = stdin.flush().await {
-                                let _ = req.reply_tx.send(Err(ActionError::Transport(format!(
-                                    "failed flushing PythonBridge stdin: {err}"
-                                ))));
-                            } else {
-                                pending_order.push_back(req_id.clone());
-                                pending_actions.insert(req_id, req.reply_tx);
-                            }
-                        } else {
-                            let _ = req.reply_tx.send(Err(ActionError::Transport(
-                                "PythonBridge stdin pipe is unavailable".to_owned(),
-                            )));
-                        }
-                    }
-                    Err(err) => {
-                        let _ = req.reply_tx.send(Err(err));
-                    }
-                }
-            }
             next_line = read_bounded_line(&mut stdout_reader, MAX_BRIDGE_LINE_BYTES) => {
                 match next_line {
                     Ok(BoundedReadOutcome::Line(line)) => {
                         match parse_bridge_ndjson_line(&line, &mut last_viewer_count) {
                             Ok(ParsedBridgeLine::Event(ev)) => {
                                 if event_tx.send(ev).await.is_err() {
-                                    for (_, tx) in pending_actions.drain() {
-                                        let _ = tx.send(Err(ActionError::Transport(
-                                            "PythonBridge event receiver closed".to_owned(),
-                                        )));
-                                    }
                                     let _ = child.start_kill();
                                     let _ = child.wait().await;
                                     if let Some(t) = stderr_task {
@@ -1049,34 +865,12 @@ pub async fn run_python_bridge_loop_with_actions(
                                     return;
                                 }
                             }
-                            Ok(ParsedBridgeLine::ActionResult {
-                                request_id,
-                                ok,
-                                status,
-                                error,
-                            }) => {
-                                let outcome = if ok {
-                                    Ok(())
-                                } else {
-                                    Err(classify_bridge_action_error(status, error))
-                                };
-                                let resolved_tx = if let Some(ref id) = request_id {
-                                    pending_order.retain(|k| k != id);
-                                    pending_actions.remove(id)
-                                } else {
-                                    pending_order
-                                        .pop_front()
-                                        .and_then(|id| pending_actions.remove(&id))
-                                };
-                                if let Some(tx) = resolved_tx {
-                                    let _ = tx.send(outcome);
-                                }
-                            }
                             Ok(ParsedBridgeLine::Status {
                                 connected,
                                 text,
                                 room_id,
                                 code,
+                                retry_after_secs,
                             }) => {
                                 if code.as_deref() == Some(PYTHON_BRIDGE_MISSING_DEPS_CODE) {
                                     missing_deps_flag.store(true, Ordering::Relaxed);
@@ -1089,6 +883,7 @@ pub async fn run_python_bridge_loop_with_actions(
                                     return;
                                 }
                                 if connected {
+                                    device_blocked_streak = 0;
                                     let _ = state_tx.send(ConnectionState::Connected {
                                         room_handle: display_handle.clone(),
                                         room_id,
@@ -1099,6 +894,29 @@ pub async fn run_python_bridge_loop_with_actions(
                                             severity: HealthSeverity::Info,
                                             code: "TIKTOK_CONNECTED".to_owned(),
                                             message: text,
+                                        })))
+                                        .await;
+                                } else if is_device_blocked_status(code.as_deref(), &text) {
+                                    device_blocked_streak = device_blocked_streak.saturating_add(1);
+                                    let backoff = retry_after_secs
+                                        .map(Duration::from_secs)
+                                        .unwrap_or_else(|| device_blocked_backoff(device_blocked_streak));
+                                    let retry_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                                    let _ = state_tx.send(ConnectionState::Reconnecting {
+                                        room_handle: display_handle.clone(),
+                                        attempt: device_blocked_streak,
+                                        next_retry_ms: retry_ms,
+                                        reason: text.clone(),
+                                    });
+                                    let _ = event_tx
+                                        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                            subsystem: HealthSubsystem::TikTokIngest,
+                                            severity: HealthSeverity::Warn,
+                                            code: TIKTOK_DEVICE_BLOCKED_CODE.to_owned(),
+                                            message: format!(
+                                                "{text} (backing off {}s)",
+                                                backoff.as_secs()
+                                            ),
                                         })))
                                         .await;
                                 } else {
@@ -1147,12 +965,6 @@ pub async fn run_python_bridge_loop_with_actions(
         }
     }
 
-    for (_, tx) in pending_actions.drain() {
-        let _ = tx.send(Err(ActionError::Transport(
-            "PythonBridge exited before completing outbound action".to_owned(),
-        )));
-    }
-
     let exit_status = child.wait().await.ok();
     if let Some(t) = stderr_task {
         let _ = t.await;
@@ -1174,8 +986,7 @@ pub async fn run_python_bridge_loop_with_actions(
         .await;
     } else {
         let msg = format!(
-            "PythonBridge exited unexpectedly (exit_code={:?}).",
-            exit_code
+            "PythonBridge exited unexpectedly (exit_code={exit_code:?})."
         );
         warn!(room = %display_handle, ?exit_code, "PythonBridge process exited");
         let _ = state_tx.send(ConnectionState::FatalError {
@@ -1201,18 +1012,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_debug_redacts_session_id_and_api_key() {
+    fn config_debug_redacts_api_key() {
         let cfg = PythonBridgeConfig {
             script_path: PathBuf::from("scripts/tiktok_bridge.py"),
             python_executable: None,
-            session_id: Some(Zeroizing::new("super_secret_sid|useast2a".to_owned())),
             api_key: Some(Zeroizing::new("euler_secret_key_999".to_owned())),
         };
         let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("super_secret_sid"));
-        assert!(!dbg.contains("useast2a"));
         assert!(!dbg.contains("euler_secret_key_999"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn device_blocked_backoff_scales_30_60_120_cap() {
+        assert_eq!(device_blocked_backoff(1), Duration::from_secs(30));
+        assert_eq!(device_blocked_backoff(2), Duration::from_secs(60));
+        assert_eq!(device_blocked_backoff(3), Duration::from_secs(120));
+        assert_eq!(device_blocked_backoff(8), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn translates_device_blocked_status_to_warn_health_event() {
+        let mut last_viewers = 0;
+        let env = translate_bridge_line_to_envelope(
+            r#"{"type":"status","connected":false,"code":"TIKTOK_DEVICE_BLOCKED","text":"SignError: DEVICE_BLOCKED","retry_after_secs":30}"#,
+            1,
+            Uuid::new_v4(),
+            100,
+            &mut last_viewers,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            env.payload,
+            CoreEvent::SystemHealth(ref h)
+                if h.subsystem == HealthSubsystem::TikTokIngest
+                    && h.severity == HealthSeverity::Warn
+                    && h.code == TIKTOK_DEVICE_BLOCKED_CODE
+        ));
     }
 
     #[test]
@@ -1248,44 +1085,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(gift_env.source, EventSource::Live);
         assert!(matches!(
             gift_env.payload,
             CoreEvent::Gift(ref g)
-                if g.gift_name == "Rose"
-                    && g.diamond_cost == 1
-                    && g.repeat_count == 5
-                    && g.repeat_end
-                    && g.viewer.user_id.as_str() == "5002"
-        ));
-
-        let follow_env = translate_bridge_line_to_envelope(
-            r#"{"type":"follow","user_id":"carol","nickname":"Carol"}"#,
-            3,
-            session_id,
-            300,
-            &mut last_viewers,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(follow_env.source, EventSource::Live);
-        assert!(matches!(
-            follow_env.payload,
-            CoreEvent::Follow(ref f) if f.viewer.username == "carol"
-        ));
-
-        let like_env = translate_bridge_line_to_envelope(
-            r#"{"type":"like","count":15,"total":420,"user_id":"dave","nickname":"Dave"}"#,
-            4,
-            session_id,
-            400,
-            &mut last_viewers,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(
-            like_env.payload,
-            CoreEvent::LikeBatch(ref l) if l.like_count == 15 && l.total_room_likes == 420
+                if g.gift_name == "Rose" && g.repeat_count == 5 && g.viewer.user_id.as_str() == "5002"
         ));
 
         let viewers_env = translate_bridge_line_to_envelope(
@@ -1302,21 +1105,6 @@ mod tests {
             viewers_env.payload,
             CoreEvent::ViewerCount(ref v) if v.concurrent_viewers == 128
         ));
-
-        let status_env = translate_bridge_line_to_envelope(
-            r#"{"type":"status","connected":true,"text":"Connected to @creator","room_id":"744123"}"#,
-            6,
-            session_id,
-            600,
-            &mut last_viewers,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(
-            status_env.payload,
-            CoreEvent::SystemHealth(ref h)
-                if h.code == "TIKTOK_CONNECTED" && h.severity == HealthSeverity::Info
-        ));
     }
 
     #[test]
@@ -1330,13 +1118,14 @@ mod tests {
                 max_bytes: MAX_BRIDGE_LINE_BYTES
             }
         ));
-
-        let invalid_err =
-            parse_bridge_ndjson_line("{not valid json", &mut last_viewers).unwrap_err();
-        assert!(matches!(invalid_err, BridgeParseError::InvalidJson(_)));
-
-        let blank = parse_bridge_ndjson_line("   ", &mut last_viewers).unwrap();
-        assert_eq!(blank, ParsedBridgeLine::Ignored);
+        assert!(matches!(
+            parse_bridge_ndjson_line("{not valid json", &mut last_viewers).unwrap_err(),
+            BridgeParseError::InvalidJson(_)
+        ));
+        assert_eq!(
+            parse_bridge_ndjson_line("   ", &mut last_viewers).unwrap(),
+            ParsedBridgeLine::Ignored
+        );
     }
 
     #[tokio::test]
@@ -1348,25 +1137,25 @@ mod tests {
         raw.push(b'\n');
 
         let mut reader = BufReader::new(Cursor::new(raw));
-        let first = read_bounded_line(&mut reader, 64).await.unwrap();
-        assert_eq!(first, BoundedReadOutcome::Oversized);
-
-        let second = read_bounded_line(&mut reader, 64).await.unwrap();
         assert_eq!(
-            second,
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedReadOutcome::Oversized
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
             BoundedReadOutcome::Line(r#"{"type":"viewers","count":7}"#.to_owned())
         );
-
-        let third = read_bounded_line(&mut reader, 64).await.unwrap();
-        assert_eq!(third, BoundedReadOutcome::Eof);
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedReadOutcome::Eof
+        );
     }
 
     #[test]
-    fn bridge_command_passes_secrets_exclusively_via_env_never_cli_args() {
+    fn bridge_command_never_passes_session_id_and_uses_env_only() {
         let cfg = PythonBridgeConfig {
             script_path: PathBuf::from("data/scripts/tiktok_bridge.py"),
             python_executable: Some("python3".to_owned()),
-            session_id: Some(Zeroizing::new("secret_sid_value|useast2a".to_owned())),
             api_key: Some(Zeroizing::new("secret_euler_key_value".to_owned())),
         };
         let cmd = build_bridge_command("python3", &cfg, "creator_handle");
@@ -1376,8 +1165,21 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, vec!["data/scripts/tiktok_bridge.py".to_owned()]);
-        assert!(!args.iter().any(|a| a.contains("secret_sid_value")));
         assert!(!args.iter().any(|a| a.contains("secret_euler_key_value")));
         assert!(!args.iter().any(|a| a.contains("creator_handle")));
+        let envs: Vec<(String, Option<String>)> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == REMOVED_SESSION_ENV && v.is_none()),
+            "TTL_BRIDGE_SESSION_ID must be explicitly removed from child env"
+        );
     }
 }

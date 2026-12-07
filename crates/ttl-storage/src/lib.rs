@@ -17,6 +17,7 @@ pub use config::{
 };
 pub use credentials::{
     EncryptedVault, ObsPassword, OsKeyringStore, SignerApiKey, TikTokCredentials,
+    generate_bridge_token, load_or_create_bridge_token, regenerate_bridge_token,
 };
 pub use crm::ViewerEventUpdate;
 pub use db::{

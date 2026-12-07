@@ -16,6 +16,7 @@ mod layout;
 mod panels_m4;
 mod panels_m5;
 mod theme;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

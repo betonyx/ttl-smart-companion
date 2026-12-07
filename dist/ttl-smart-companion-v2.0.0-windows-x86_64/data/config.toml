@@ -1,4 +1,4 @@
-locale = "en-US"
+locale = "zh-TW"
 active_layout = "desktop_moderation"
 overlay_port = 17845
 signer_mode = "python_bridge"
@@ -12,7 +12,7 @@ obs_port = 4455
 obs_auto_connect = false
 tts_default_voice = "en_US-lessac-medium"
 active_profile = "desktop_moderation"
-enabled_addons = []
+enabled_addons = ["ja-zh-locales"]
 vr_hud_mode = false
 
 [crm_auto_tags]
