@@ -41,6 +41,12 @@ impl PanelId {
     pub const CORE_VIEWER_CRM: &'static str = "core.viewer_crm";
     /// Core moderation audit log, AutoMod settings, and circuit breaker control panel.
     pub const CORE_MOD_AUDIT: &'static str = "core.mod_audit";
+    /// Core OBS Studio live telemetry, scene switcher, source toggles, and audio mixer panel.
+    pub const CORE_OBS_CONTROL: &'static str = "core.obs_control";
+    /// Core logical audio alias bindings and offline Piper TTS queue/control panel.
+    pub const CORE_AUDIO_TTS: &'static str = "core.audio_tts";
+    /// Core Stage 6 automation rule editor and execution inspector panel.
+    pub const CORE_RULE_ENGINE: &'static str = "core.rule_engine";
     /// Core synthetic emitter and `.jsonl` session recorder/replayer panel.
     pub const CORE_SESSION_REPLAY: &'static str = "core.session_replay";
     /// Core storage diagnostics and `SystemHealth` monitor panel.

@@ -1,0 +1,24 @@
+[package]
+name = "ttl-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless cross-platform cpal/rodio audio router, logical alias resolver, and offline Piper ONNX TTS engine."
+
+[lints]
+workspace = true
+
+[dependencies]
+cpal.workspace = true
+regex.workspace = true
+rodio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ttl-protocol.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

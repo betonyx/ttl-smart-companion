@@ -1,0 +1,26 @@
+[package]
+name = "ttl-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless async obs-websocket v5 client, 1 Hz telemetry, and scene/mixer controller for TTL Smart Companion."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ttl-protocol.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

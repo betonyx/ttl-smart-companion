@@ -3,9 +3,12 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::audio::{AudioAliasBinding, TtsPriority};
+use crate::automation::{AutomationRule, ContextProfileConfig};
 use crate::crm::ViewerQuery;
 use crate::events::{ModerationActionKind, ViewerId};
 use crate::moderation::{AutoModConfig, CustomCommandConfig};
+use crate::obs::ObsCommand;
 
 /// Category of synthetic event to emit for offline verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -136,6 +139,92 @@ pub enum CoreCommand {
     },
     /// Disable authenticated outbound actions and revert to Read-Only ingestion.
     DisableAuthenticatedSession,
+    /// Connect or reconnect to OBS Studio WebSocket v5 at `host:port` (password loaded securely via `ttl-storage`).
+    ConnectObs {
+        /// OBS WebSocket host (typically `127.0.0.1`).
+        host: String,
+        /// OBS WebSocket port (default `4455`).
+        port: u16,
+    },
+    /// Disconnect from OBS Studio WebSocket v5.
+    DisconnectObs,
+    /// Dispatch a live control command to `ttl-obs` (scene switch, source visibility, mixer mute/volume, refresh).
+    ObsControl {
+        /// OBS control command payload.
+        command: ObsCommand,
+    },
+    /// Update a logical audio alias binding in `os_bindings.<os>.toml` and the live router.
+    UpdateAudioAlias {
+        /// Logical alias name (`vr_headset`, `obs_alerts`, `desktop_monitor`).
+        alias: String,
+        /// New OS hardware device binding and missing-device policy.
+        binding: AudioAliasBinding,
+    },
+    /// Re-enumerate OS audio output devices and local Piper voices.
+    RefreshAudioDevices,
+    /// Enqueue a manual or rule-triggered offline Piper TTS utterance.
+    TtsSpeak {
+        /// Logical audio alias.
+        alias: String,
+        /// Piper voice ID (empty uses default voice).
+        voice: String,
+        /// Utterance text (sanitized and capped at 240 chars).
+        text: String,
+        /// Queue priority (`Normal` or `High`).
+        priority: TtsPriority,
+    },
+    /// Immediately skip the currently playing TTS utterance.
+    TtsSkipCurrent,
+    /// Immediately flush all pending TTS utterances (and stop current playback).
+    TtsFlushQueue,
+    /// Toggle global TTS mute state.
+    TtsToggleMute,
+    /// Set the default Piper TTS voice ID.
+    TtsSetDefaultVoice {
+        /// Piper voice ID.
+        voice: String,
+    },
+    /// Play a local sound effect file relative to `./data/` on a logical audio alias.
+    PlaySfx {
+        /// Logical audio alias.
+        alias: String,
+        /// Relative path under `./data/`.
+        file: String,
+        /// Linear volume (`0.0..=1.0`).
+        volume: f32,
+    },
+    /// Replace and persist the portable automation rules list in `./data/rules.toml`.
+    SaveRules {
+        /// Full replacement rule list.
+        rules: Vec<AutomationRule>,
+    },
+    /// Enable or disable a single automation rule by ID.
+    ToggleRule {
+        /// Rule identifier.
+        rule_id: String,
+        /// Desired enabled state.
+        enabled: bool,
+    },
+    /// Manually trigger a single automation rule with a synthetic test context.
+    TestRule {
+        /// Rule identifier to test.
+        rule_id: String,
+    },
+    /// Manually switch the active Context-Aware Profile.
+    SetActiveProfile {
+        /// Target profile ID.
+        profile_id: String,
+    },
+    /// Toggle the Manual Profile Lock (pauses automatic OS app / OBS scene switching).
+    SetProfileManualLock {
+        /// `true` to lock the current profile; `false` to resume automatic switching.
+        locked: bool,
+    },
+    /// Update the configured Context-Aware Profile definitions.
+    UpdateContextProfiles {
+        /// Replacement profile list.
+        profiles: Vec<ContextProfileConfig>,
+    },
     /// Request cooperative shutdown of the core microkernel.
     Shutdown,
 }

@@ -5,6 +5,8 @@ members = [
     "crates/ttl-storage",
     "crates/ttl-tiktok",
     "crates/ttl-automod",
+    "crates/ttl-obs",
+    "crates/ttl-audio",
     "crates/ttl-core",
     "crates/ttl-app",
 ]
@@ -33,14 +35,18 @@ ttl-protocol = { path = "crates/ttl-protocol" }
 ttl-storage = { path = "crates/ttl-storage" }
 ttl-tiktok = { path = "crates/ttl-tiktok" }
 ttl-automod = { path = "crates/ttl-automod" }
+ttl-obs = { path = "crates/ttl-obs" }
+ttl-audio = { path = "crates/ttl-audio" }
 ttl-core = { path = "crates/ttl-core" }
 
 anyhow = "1.0"
 argon2 = "0.5"
 async-trait = "0.1"
+base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = "0.31"
 egui_dock = { version = "0.16", features = ["serde"] }
@@ -51,9 +57,12 @@ prost = "0.13"
 rand = "0.9"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-wav", "symphonia-vorbis", "symphonia-mp3", "symphonia-flac"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "macros", "net"] }

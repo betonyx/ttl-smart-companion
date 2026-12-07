@@ -70,6 +70,18 @@ impl DataPaths {
         self.root.join("config.toml")
     }
 
+    /// Path to portable `./data/rules.toml` (Stage 6 Automation Rule Engine).
+    #[must_use]
+    pub fn rules_path(&self) -> PathBuf {
+        self.root.join("rules.toml")
+    }
+
+    /// Path to `./data/tts_models/` (local offline Piper `.onnx` + `.onnx.json` voices).
+    #[must_use]
+    pub fn tts_models_dir(&self) -> PathBuf {
+        self.root.join("tts_models")
+    }
+
     /// Path to the OS-scoped hardware/process bindings file:
     /// `os_bindings.windows.toml` on Windows or `os_bindings.linux.toml` on Linux.
     #[must_use]
@@ -159,6 +171,7 @@ impl DataPaths {
             self.sessions_dir(),
             self.layouts_dir(),
             self.addons_dir(),
+            self.tts_models_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|source| StorageError::Io { path: dir, source })?;
         }

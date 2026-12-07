@@ -26,6 +26,7 @@ use crate::error::{StorageError, StorageResult};
 const KEYRING_SERVICE: &str = "ttl-smart-companion";
 const KEYRING_ACCOUNT_SESSION_ID: &str = "tiktok_sessionid";
 const KEYRING_ACCOUNT_TARGET_IDC: &str = "tiktok_tt_target_idc";
+const KEYRING_ACCOUNT_OBS_PASSWORD: &str = "obs_websocket_password";
 
 const VAULT_MAGIC: &[u8; 4] = b"TTLV";
 const VAULT_VERSION: u8 = 1;
@@ -85,6 +86,44 @@ impl fmt::Debug for TikTokCredentials {
                     &"[REDACTED]"
                 },
             )
+            .finish()
+    }
+}
+
+/// Sensitive OBS Studio WebSocket v5 password.
+///
+/// Automatically zeroized from memory on drop and always redacted in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ObsPassword(pub String);
+
+impl ObsPassword {
+    /// Constructs a new OBS password wrapper.
+    #[must_use]
+    pub fn new(password: impl Into<String>) -> Self {
+        Self(password.into())
+    }
+
+    /// Returns the underlying password string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if the password is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for ObsPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ObsPassword")
+            .field(if self.0.is_empty() {
+                &"<empty>"
+            } else {
+                &"[REDACTED]"
+            })
             .finish()
     }
 }
@@ -173,14 +212,56 @@ impl OsKeyringStore {
         }
         Ok(())
     }
+
+    /// Saves the OBS WebSocket v5 password to the OS native credential store (`R.02`, SRS 5.3).
+    pub fn save_obs_password(&self, password: &ObsPassword) -> StorageResult<()> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_OBS_PASSWORD)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        if password.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(err) => Err(StorageError::Keyring(err.to_string())),
+            }
+        } else {
+            entry
+                .set_password(password.as_str())
+                .map_err(|err| StorageError::Keyring(err.to_string()))
+        }
+    }
+
+    /// Loads the OBS WebSocket v5 password from the OS native credential store.
+    /// Returns `Ok(None)` if no password is stored.
+    pub fn load_obs_password(&self) -> StorageResult<Option<ObsPassword>> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_OBS_PASSWORD)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        match entry.get_password() {
+            Ok(val) => Ok(Some(ObsPassword::new(val))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
+    /// Deletes the stored OBS WebSocket v5 password from the OS native credential store.
+    pub fn clear_obs_password(&self) -> StorageResult<()> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_OBS_PASSWORD)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
 }
 
 /// Private plaintext payload serialized inside the encrypted vault.
 /// Zeroized immediately on drop.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct VaultPayload {
+    #[serde(default)]
     session_id: String,
+    #[serde(default)]
     tt_target_idc: String,
+    #[serde(default)]
+    obs_password: String,
 }
 
 /// Secondary opt-in credential backend: encrypted dual-boot vault at
@@ -218,16 +299,75 @@ impl EncryptedVault {
     }
 
     /// Encrypts `creds` under `passphrase` using Argon2id + XChaCha20-Poly1305 and
-    /// writes the vault atomically to disk.
+    /// writes the vault atomically to disk, preserving any stored OBS password.
     pub fn save(&self, creds: &TikTokCredentials, passphrase: &str) -> StorageResult<()> {
-        if passphrase.is_empty() {
-            return Err(StorageError::Vault(
-                "vault passphrase cannot be empty".to_owned(),
-            ));
-        }
         if creds.session_id.is_empty() {
             return Err(StorageError::Vault(
                 "sessionid cannot be empty".to_owned(),
+            ));
+        }
+        let mut payload = if self.exists() {
+            self.load_payload(passphrase).unwrap_or(VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+            })
+        } else {
+            VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+            }
+        };
+        payload.session_id = creds.session_id.clone();
+        payload.tt_target_idc = creds.tt_target_idc.clone();
+        self.save_payload(&payload, passphrase)
+    }
+
+    /// Saves the OBS WebSocket v5 password inside the encrypted dual-boot vault,
+    /// preserving any stored TikTok credentials.
+    pub fn save_obs_password(&self, password: &ObsPassword, passphrase: &str) -> StorageResult<()> {
+        let mut payload = if self.exists() {
+            self.load_payload(passphrase).unwrap_or(VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+            })
+        } else {
+            VaultPayload {
+                session_id: String::new(),
+                tt_target_idc: String::new(),
+                obs_password: String::new(),
+            }
+        };
+        payload.obs_password = password.as_str().to_owned();
+        self.save_payload(&payload, passphrase)
+    }
+
+    /// Decrypts and loads `TikTokCredentials` from disk using `passphrase`.
+    /// Returns `StorageError::Vault` if the passphrase is incorrect or the file is tampered.
+    pub fn load(&self, passphrase: &str) -> StorageResult<TikTokCredentials> {
+        let payload = self.load_payload(passphrase)?;
+        Ok(TikTokCredentials::new(
+            payload.session_id.clone(),
+            payload.tt_target_idc.clone(),
+        ))
+    }
+
+    /// Decrypts and loads the OBS WebSocket v5 password from disk using `passphrase`.
+    pub fn load_obs_password(&self, passphrase: &str) -> StorageResult<Option<ObsPassword>> {
+        let payload = self.load_payload(passphrase)?;
+        if payload.obs_password.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(ObsPassword::new(payload.obs_password.clone())))
+        }
+    }
+
+    fn save_payload(&self, payload: &VaultPayload, passphrase: &str) -> StorageResult<()> {
+        if passphrase.is_empty() {
+            return Err(StorageError::Vault(
+                "vault passphrase cannot be empty".to_owned(),
             ));
         }
 
@@ -254,12 +394,8 @@ impl EncryptedVault {
         header.extend_from_slice(&salt);
         header.extend_from_slice(&nonce_bytes);
 
-        let payload = VaultPayload {
-            session_id: creds.session_id.clone(),
-            tt_target_idc: creds.tt_target_idc.clone(),
-        };
         let plaintext = Zeroizing::new(
-            serde_json::to_vec(&payload)
+            serde_json::to_vec(payload)
                 .map_err(|err| StorageError::Vault(format!("serialize error: {err}")))?,
         );
 
@@ -290,9 +426,7 @@ impl EncryptedVault {
         Ok(())
     }
 
-    /// Decrypts and loads `TikTokCredentials` from disk using `passphrase`.
-    /// Returns `StorageError::Vault` if the passphrase is incorrect or the file is tampered.
-    pub fn load(&self, passphrase: &str) -> StorageResult<TikTokCredentials> {
+    fn load_payload(&self, passphrase: &str) -> StorageResult<VaultPayload> {
         if passphrase.is_empty() {
             return Err(StorageError::Vault(
                 "vault passphrase cannot be empty".to_owned(),
@@ -350,13 +484,8 @@ impl EncryptedVault {
                 })?,
         );
 
-        let payload: VaultPayload = serde_json::from_slice(plaintext.as_slice())
-            .map_err(|err| StorageError::Vault(format!("invalid vault payload: {err}")))?;
-
-        Ok(TikTokCredentials::new(
-            payload.session_id.clone(),
-            payload.tt_target_idc.clone(),
-        ))
+        serde_json::from_slice(plaintext.as_slice())
+            .map_err(|err| StorageError::Vault(format!("invalid vault payload: {err}")))
     }
 
     /// Removes the encrypted vault file from disk if it exists.

@@ -490,6 +490,14 @@ pub enum HealthSubsystem {
     CircuitBreaker,
     /// Core broadcast Event Bus.
     EventBus,
+    /// OBS Studio WebSocket v5 controller.
+    Obs,
+    /// Cross-platform audio routing and offline Piper TTS.
+    Audio,
+    /// Stage 6 automation rule engine.
+    RuleEngine,
+    /// Context-aware profile engine.
+    ProfileEngine,
 }
 
 /// Severity level of a [`SystemHealthEvent`].

@@ -12,15 +12,19 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+ttl-audio.workspace = true
 ttl-automod.workspace = true
+ttl-obs.workspace = true
 ttl-protocol.workspace = true
 ttl-storage.workspace = true
 ttl-tiktok.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

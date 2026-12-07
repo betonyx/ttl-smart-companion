@@ -12,9 +12,10 @@ pub mod paths;
 
 pub use config::{
     AppConfig, AudioAliasBinding, DEFAULT_SIGNER_URL, MissingDevicePolicy, OsBindings,
-    load_or_default_toml, write_bytes_atomic, write_toml_atomic,
+    default_app_aliases, default_audio_aliases, load_or_default_toml, write_bytes_atomic,
+    write_toml_atomic,
 };
-pub use credentials::{EncryptedVault, OsKeyringStore, TikTokCredentials};
+pub use credentials::{EncryptedVault, ObsPassword, OsKeyringStore, TikTokCredentials};
 pub use crm::ViewerEventUpdate;
 pub use db::{
     SessionRecord, StorageDiagnostics, StorageHandle, StorageOpenOptions, StorageStartup,

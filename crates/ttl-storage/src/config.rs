@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use ttl_protocol::{AuthBackend, AutoModConfig, CrmAutoTagConfig, CustomCommandConfig};
+pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy};
+use ttl_protocol::{
+    AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET, AuthBackend,
+    AutoModConfig, ContextProfileConfig, CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OBS_HOST,
+    DEFAULT_OBS_PORT, default_context_profiles,
+};
 
 use crate::error::{StorageError, StorageResult};
 
@@ -18,7 +23,8 @@ pub const DEFAULT_SIGNER_URL: &str = "https://tiktok.eulerstream.com/webcast/fet
 /// Portable application configuration stored at `./data/config.toml`.
 ///
 /// Contains only OS-agnostic, non-sensitive settings safe to share across Windows and Linux.
-/// Session credentials (`sessionid`, `tt-target-idc`) are NEVER stored here (`R.02`).
+/// Session credentials (`sessionid`, `tt-target-idc`) and the OBS WebSocket password are
+/// NEVER stored here (`R.02`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -42,6 +48,18 @@ pub struct AppConfig {
     pub auth_enabled: bool,
     /// Preferred credential storage backend (`os_keyring` default, `encrypted_vault` opt-in, `R.02`).
     pub auth_backend: AuthBackend,
+    /// OBS WebSocket v5 host address (password stored strictly in keyring/vault).
+    pub obs_host: String,
+    /// OBS WebSocket v5 port (default `4455`).
+    pub obs_port: u16,
+    /// Whether to auto-connect to OBS Studio at startup.
+    pub obs_auto_connect: bool,
+    /// Default local Piper TTS voice identifier (stem under `./data/tts_models/`).
+    pub tts_default_voice: String,
+    /// Active Context-Aware Profile identifier.
+    pub active_profile: String,
+    /// Configured Context-Aware Profiles.
+    pub profiles: Vec<ContextProfileConfig>,
 }
 
 impl Default for AppConfig {
@@ -57,29 +75,91 @@ impl Default for AppConfig {
             custom_commands: Vec::new(),
             auth_enabled: false,
             auth_backend: AuthBackend::OsKeyring,
+            obs_host: DEFAULT_OBS_HOST.to_owned(),
+            obs_port: DEFAULT_OBS_PORT,
+            obs_auto_connect: false,
+            tts_default_voice: "en_US-lessac-medium".to_owned(),
+            active_profile: "desktop_moderation".to_owned(),
+            profiles: default_context_profiles(),
         }
     }
 }
 
-/// Policy applied when an OS-bound audio device is unplugged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum MissingDevicePolicy {
-    /// Silence playback rather than leaking private headset audio to speakers.
-    #[default]
-    Mute,
-    /// Fall back to the operating system's default output device.
-    FallbackDefault,
+/// Returns default OS-agnostic logical audio alias bindings (`vr_headset` defaults to
+/// privacy-safe `Mute` when unplugged, `R.03`).
+#[must_use]
+pub fn default_audio_aliases() -> BTreeMap<String, AudioAliasBinding> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        AUDIO_ALIAS_VR_HEADSET.to_owned(),
+        AudioAliasBinding {
+            device_id: String::new(),
+            missing_device_policy: MissingDevicePolicy::Mute,
+        },
+    );
+    map.insert(
+        AUDIO_ALIAS_OBS_ALERTS.to_owned(),
+        AudioAliasBinding {
+            device_id: String::new(),
+            missing_device_policy: MissingDevicePolicy::FallbackDefault,
+        },
+    );
+    map.insert(
+        AUDIO_ALIAS_DESKTOP_MONITOR.to_owned(),
+        AudioAliasBinding {
+            device_id: String::new(),
+            missing_device_policy: MissingDevicePolicy::FallbackDefault,
+        },
+    );
+    map
 }
 
-/// OS-specific binding for a logical audio alias (e.g. `vr_headset`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioAliasBinding {
-    /// OS-specific hardware device identifier.
-    pub device_id: String,
-    /// Behavior when the bound device is unavailable.
-    #[serde(default)]
-    pub missing_device_policy: MissingDevicePolicy,
+/// Returns sensible default OS-scoped logical application aliases (`work_cad`, `vrchat`,
+/// `competitive_game`) for the compiled target OS.
+#[must_use]
+pub fn default_app_aliases() -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    #[cfg(target_os = "windows")]
+    {
+        map.insert(
+            "work_cad".to_owned(),
+            vec![
+                "blender.exe".to_owned(),
+                "acad.exe".to_owned(),
+                "revit.exe".to_owned(),
+                "code.exe".to_owned(),
+            ],
+        );
+        map.insert("vrchat".to_owned(), vec!["vrchat.exe".to_owned()]);
+        map.insert(
+            "competitive_game".to_owned(),
+            vec![
+                "valorant.exe".to_owned(),
+                "cs2.exe".to_owned(),
+                "r5apex.exe".to_owned(),
+            ],
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        map.insert(
+            "work_cad".to_owned(),
+            vec![
+                "blender".to_owned(),
+                "freecad".to_owned(),
+                "code".to_owned(),
+            ],
+        );
+        map.insert(
+            "vrchat".to_owned(),
+            vec!["vrchat.exe".to_owned(), "vrchat".to_owned()],
+        );
+        map.insert(
+            "competitive_game".to_owned(),
+            vec!["cs2".to_owned(), "dota2".to_owned()],
+        );
+    }
+    map
 }
 
 /// OS-scoped hardware, window, and process bindings stored in

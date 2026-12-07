@@ -27,6 +27,9 @@ use crate::i18n::I18n;
 use crate::layout::{
     PanelRegistry, WorkspacePreset, default_dock_state, load_layout_or_default, save_layout,
 };
+use crate::panels_m4::{
+    M4UiState, render_audio_tts_panel, render_obs_control_panel, render_rule_engine_panel,
+};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +101,9 @@ pub struct TtlApp {
     mod_cmd_trigger_draft: String,
     mod_cmd_response_draft: String,
     mod_whitelist_id_draft: String,
+    // M4 OBS, Audio/TTS, Rule Engine & Profile UI state
+    m4: M4UiState,
+    last_synced_profile_id: String,
 }
 
 impl TtlApp {
@@ -141,6 +147,8 @@ impl TtlApp {
         };
         let signer_url_input = config.signer_url.clone();
         let auth_backend_draft = config.auth_backend;
+        let m4 = M4UiState::from_config(&config);
+        let last_synced_profile_id = core.profile_snapshot().active_profile_id;
 
         Self {
             core,
@@ -175,6 +183,8 @@ impl TtlApp {
             mod_cmd_trigger_draft: String::new(),
             mod_cmd_response_draft: String::new(),
             mod_whitelist_id_draft: String::new(),
+            m4,
+            last_synced_profile_id,
         }
     }
 
@@ -722,6 +732,59 @@ impl TtlApp {
 
                     ui.separator();
 
+                    // Context-Aware Profile Controls: active profile badge, manual selector & Manual Profile Lock
+                    let profile_snap = self.core.profile_snapshot();
+                    let active_profile_name = profile_snap
+                        .available_profiles
+                        .iter()
+                        .find(|p| p.id == profile_snap.active_profile_id)
+                        .map_or(profile_snap.active_profile_id.as_str(), |p| p.name.as_str());
+
+                    let (lock_badge, lock_color) = if profile_snap.manual_lock {
+                        (self.i18n.t("toolbar.profile.locked"), theme::ACCENT_WARN)
+                    } else {
+                        (self.i18n.t("toolbar.profile.auto"), theme::ACCENT_SUCCESS)
+                    };
+                    ui.label(
+                        RichText::new(format!("[{lock_badge}]"))
+                            .monospace()
+                            .small()
+                            .strong()
+                            .color(lock_color),
+                    );
+
+                    let mut selected_profile = profile_snap.active_profile_id.clone();
+                    let prev_profile = selected_profile.clone();
+                    egui::ComboBox::from_id_salt("toolbar_profile_selector")
+                        .width(142.0)
+                        .selected_text(active_profile_name)
+                        .show_ui(ui, |ui| {
+                            for prof in &profile_snap.available_profiles {
+                                ui.selectable_value(
+                                    &mut selected_profile,
+                                    prof.id.clone(),
+                                    &prof.name,
+                                );
+                            }
+                        });
+                    if selected_profile != prev_profile {
+                        let _ = self.core.try_send_command(CoreCommand::SetActiveProfile {
+                            profile_id: selected_profile,
+                        });
+                    }
+
+                    let mut locked = profile_snap.manual_lock;
+                    if ui
+                        .toggle_value(&mut locked, self.i18n.t("toolbar.profile.lock"))
+                        .changed()
+                    {
+                        let _ = self
+                            .core
+                            .try_send_command(CoreCommand::SetProfileManualLock { locked });
+                    }
+
+                    ui.separator();
+
                     // Workspace Presets Menu (R.05)
                     let presets_label = self.i18n.t("toolbar.presets").to_owned();
                     ui.menu_button(presets_label, |ui| {
@@ -810,6 +873,24 @@ impl eframe::App for TtlApp {
             self.crm_notes_loaded_for = Some(profile.summary.user_id.clone());
         }
 
+        // Atomic profile switch: sync active dock layout when Context-Aware Profile changes.
+        let profile_snap = self.core.profile_snapshot();
+        if profile_snap.active_profile_id != self.last_synced_profile_id {
+            self.last_synced_profile_id = profile_snap.active_profile_id.clone();
+            let layout_name = profile_snap.active_layout_name.clone();
+            let fallback_preset = WorkspacePreset::from_layout_name(&layout_name);
+            let layout_path = self.core.paths().layout_file(&layout_name);
+            self.dock_state = load_layout_or_default(&layout_path, fallback_preset);
+            self.config.active_layout = layout_name;
+            self.config.active_profile = profile_snap.active_profile_id.clone();
+            self.persist_config_if_writable();
+            self.status_toast = Some(format!(
+                "{}: {}",
+                self.i18n.t("toolbar.profile.switched"),
+                profile_snap.active_profile_id
+            ));
+        }
+
         self.render_top_toolbar(ctx);
         self.render_settings_window(ctx);
 
@@ -820,6 +901,7 @@ impl eframe::App for TtlApp {
         dock_style.separator.color_dragged = theme::ACCENT_INFO;
 
         let mut pending_actions = Vec::new();
+        let mut persist_config_requested = false;
         let mut viewer = TtlTabViewer {
             core: &self.core,
             shared: &self.shared,
@@ -843,6 +925,9 @@ impl eframe::App for TtlApp {
             mod_cmd_trigger_draft: &mut self.mod_cmd_trigger_draft,
             mod_cmd_response_draft: &mut self.mod_cmd_response_draft,
             mod_whitelist_id_draft: &mut self.mod_whitelist_id_draft,
+            m4: &mut self.m4,
+            persist_config_requested: &mut persist_config_requested,
+            status_toast: &mut self.status_toast,
             actions: &mut pending_actions,
         };
 
@@ -850,6 +935,9 @@ impl eframe::App for TtlApp {
             .style(dock_style)
             .show(ctx, &mut viewer);
 
+        if persist_config_requested {
+            self.persist_config_if_writable();
+        }
         if !pending_actions.is_empty() {
             self.handle_ui_actions(ctx, pending_actions);
         }
@@ -888,6 +976,9 @@ struct TtlTabViewer<'a> {
     mod_cmd_trigger_draft: &'a mut String,
     mod_cmd_response_draft: &'a mut String,
     mod_whitelist_id_draft: &'a mut String,
+    m4: &'a mut M4UiState,
+    persist_config_requested: &'a mut bool,
+    status_toast: &'a mut Option<String>,
     actions: &'a mut Vec<UiAction>,
 }
 
@@ -908,6 +999,26 @@ impl TabViewer for TtlTabViewer<'_> {
             PanelId::CORE_GIFTS_GOALS => self.render_gifts_goals(ui),
             PanelId::CORE_VIEWER_CRM => self.render_viewer_crm(ui),
             PanelId::CORE_MOD_AUDIT => self.render_mod_audit(ui),
+            PanelId::CORE_OBS_CONTROL => render_obs_control_panel(
+                ui,
+                self.core,
+                self.i18n,
+                self.m4,
+                self.config,
+                self.persist_config_requested,
+                self.status_toast,
+            ),
+            PanelId::CORE_AUDIO_TTS => render_audio_tts_panel(
+                ui,
+                self.core,
+                self.i18n,
+                self.m4,
+                self.config,
+                self.persist_config_requested,
+            ),
+            PanelId::CORE_RULE_ENGINE => {
+                render_rule_engine_panel(ui, self.core, self.i18n, self.m4)
+            }
             PanelId::CORE_SESSION_REPLAY => self.render_session_replay(ui),
             PanelId::CORE_SYSTEM_HEALTH => self.render_system_health(ui),
             _ => {

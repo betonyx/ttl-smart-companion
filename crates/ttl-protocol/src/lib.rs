@@ -4,13 +4,26 @@
 //! dependencies so every headless backend crate and the UI shell share a single
 //! canonical protocol surface.
 
+pub mod audio;
+pub mod automation;
 pub mod commands;
 pub mod crm;
 pub mod events;
 pub mod moderation;
+pub mod obs;
 pub mod panel;
 pub mod replay;
 
+pub use audio::{
+    AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET,
+    AudioAliasBinding, AudioDeviceInfo, AudioTtsSnapshot, MissingDevicePolicy, TtsPriority,
+    TtsQueueItem, TtsVoiceInfo,
+};
+pub use automation::{
+    AutomationRule, ConditionOp, ContextProfileConfig, ProfileStateSnapshot, RuleAction,
+    RuleCondition, RuleCooldown, RuleExecutionRecord, RuleExecutionStatus, RuleTrigger, RulesFile,
+    default_context_profiles,
+};
 pub use commands::{CoreCommand, SyntheticEventKind};
 pub use crm::{
     ConnectionState, CrmAutoTagConfig, TagSource, ViewerProfile, ViewerQuery, ViewerSessionHistory,
@@ -26,6 +39,10 @@ pub use events::{
 pub use moderation::{
     AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, CircuitBreakerState,
     CustomCommandConfig, ModerationAuditEntry, OutboundAction,
+};
+pub use obs::{
+    DEFAULT_OBS_HOST, DEFAULT_OBS_PORT, ObsAudioInput, ObsCommand, ObsConnectionState,
+    ObsSceneItem, ObsStateSnapshot, ObsTelemetry,
 };
 pub use panel::{PanelId, PanelIdError};
 pub use replay::{REPLAY_SCHEMA_VERSION, ReplayRecord, SessionHeaderRecord};

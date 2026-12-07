@@ -8,6 +8,7 @@ mod app;
 mod bridge;
 mod i18n;
 mod layout;
+mod panels_m4;
 mod theme;
 
 use std::path::PathBuf;

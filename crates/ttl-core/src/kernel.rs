@@ -4,28 +4,35 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
+use ttl_audio::{AudioTtsEngine, AudioTtsHandle};
 use ttl_automod::AutoModEngine;
+use ttl_obs::{ObsClient, ObsClientConfig, ObsClientEvent};
 use ttl_protocol::{
-    AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, CircuitBreakerState, ConnectionState,
-    CoreCommand, CoreEvent, CrmAutoTagConfig, CustomCommandConfig, EventEnvelope, EventSource,
-    HealthSeverity, HealthSubsystem, ModerationActionEvent, ModerationActionKind,
-    ModerationActorType, ModerationAuditEntry, ModerationStatus, OutboundAction, StorageMode,
+    AudioTtsSnapshot, AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, AutomationRule,
+    CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent, CrmAutoTagConfig,
+    CustomCommandConfig, EventEnvelope, EventSource, HealthSeverity, HealthSubsystem,
+    ModerationActionEvent, ModerationActionKind, ModerationActorType, ModerationAuditEntry,
+    ModerationStatus, ObsCommand, ObsConnectionState, ObsStateSnapshot, OutboundAction,
+    ProfileStateSnapshot, RuleAction, RuleExecutionRecord, RulesFile, StorageMode,
     SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
 };
 use ttl_storage::{
-    AppConfig, DataPaths, OsBindings, StorageDiagnostics, StorageHandle, StorageOpenOptions,
-    TikTokCredentials, load_or_default_toml, write_toml_atomic,
+    AppConfig, DataPaths, ObsPassword, OsBindings, OsKeyringStore, StorageDiagnostics,
+    StorageHandle, StorageOpenOptions, TikTokCredentials, default_app_aliases,
+    default_audio_aliases, load_or_default_toml, write_toml_atomic,
 };
 use ttl_tiktok::{
     ActionDispatcher, AuthSessionCookies, HttpActionTransport, HttpSignatureProvider, IngestConfig,
     IngestSession, SignatureProvider,
 };
+use zeroize::Zeroizing;
 
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
@@ -33,14 +40,18 @@ use crate::pipeline::{
     ModerationRecordInput, PipelineModContext, enrich_event_with_crm, execute_outbound_or_block,
     record_and_emit_moderation, run_automod_pipeline,
 };
+use crate::profiles::{ProfileEngine, SafeProcessScanner};
 use crate::recorder::SessionRecorder;
 use crate::replayer::SessionReplayer;
+use crate::rules::{DispatchedRuleAction, RuleEngine, schedule_obs_source_auto_revert};
 use crate::synthetic::SyntheticEmitter;
 
 /// Bounded inbound command channel capacity (SRS 4.2).
 pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
 const INGEST_EVENT_CHANNEL_CAPACITY: usize = 512;
 const AUTH_CHANNEL_CAPACITY: usize = 8;
+const OBS_CMD_CHANNEL_CAPACITY: usize = 64;
+const OBS_EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Live snapshot of microkernel ingestion, recording, replay, auth, and AutoMod
 /// status for non-blocking UI polling.
@@ -79,10 +90,15 @@ enum AuthActivationRequest {
         backend: AuthBackend,
         dispatcher: Arc<ActionDispatcher>,
     },
+    ConnectObs {
+        host: String,
+        port: u16,
+        password: Option<ObsPassword>,
+    },
 }
 
 /// Cheaply cloneable handle used by `ttl-app` or CLI tools to interact with `ttl-core`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CoreHandle {
     bus: EventBus,
     command_tx: mpsc::Sender<CoreCommand>,
@@ -92,7 +108,20 @@ pub struct CoreHandle {
     startup_alerts: Arc<Vec<SystemHealthEvent>>,
     status: Arc<RwLock<CoreStatusSnapshot>>,
     crm_cache: Arc<RwLock<Vec<ViewerSummary>>>,
+    obs_snapshot: Arc<RwLock<ObsStateSnapshot>>,
+    audio: AudioTtsHandle,
+    rules_cache: Arc<RwLock<Vec<AutomationRule>>>,
+    rule_executions_cache: Arc<RwLock<Vec<RuleExecutionRecord>>>,
+    profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
     cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for CoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreHandle")
+            .field("diagnostics", &self.diagnostics)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CoreHandle {
@@ -143,6 +172,65 @@ impl CoreHandle {
             })
             .await
             .map_err(|_| CoreError::CommandChannelClosed)
+    }
+
+    /// Connects to OBS Studio WebSocket v5 using a zeroized password loaded from
+    /// keyring/vault (never passed through serialized `CoreCommand` logs).
+    pub fn try_connect_obs_with_password(
+        &self,
+        host: String,
+        port: u16,
+        password: Option<ObsPassword>,
+    ) -> CoreResult<()> {
+        self.auth_tx
+            .try_send(AuthActivationRequest::ConnectObs {
+                host,
+                port,
+                password,
+            })
+            .map_err(|_| CoreError::CommandChannelClosed)
+    }
+
+    /// Returns the latest non-blocking OBS Studio state & 1 Hz telemetry snapshot.
+    #[must_use]
+    pub fn obs_snapshot(&self) -> ObsStateSnapshot {
+        self.obs_snapshot
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest non-blocking Audio routing & offline Piper TTS snapshot.
+    #[must_use]
+    pub fn audio_snapshot(&self) -> AudioTtsSnapshot {
+        self.audio.snapshot()
+    }
+
+    /// Returns the currently loaded Stage 6 automation rules without blocking.
+    #[must_use]
+    pub fn rules_snapshot(&self) -> Vec<AutomationRule> {
+        self.rules_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns recent Stage 6 rule execution records (newest first) without blocking.
+    #[must_use]
+    pub fn rule_executions_snapshot(&self) -> Vec<RuleExecutionRecord> {
+        self.rule_executions_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest non-blocking Context-Aware Profile Engine snapshot.
+    #[must_use]
+    pub fn profile_snapshot(&self) -> ProfileStateSnapshot {
+        self.profile_snapshot
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the resolved portable `./data/` paths.
@@ -218,6 +306,7 @@ pub struct CoreKernel {
     handle: CoreHandle,
     config: AppConfig,
     os_bindings: OsBindings,
+    audio_engine: Option<AudioTtsEngine>,
     tasks: JoinSet<()>,
 }
 
@@ -238,7 +327,14 @@ impl CoreKernel {
     ) -> CoreResult<Self> {
         let storage_startup = StorageHandle::open(paths.clone(), storage_options)?;
         let config: AppConfig = load_or_default_toml(&paths.config_path())?;
-        let os_bindings: OsBindings = load_or_default_toml(&paths.os_bindings_path())?;
+        let mut os_bindings: OsBindings = load_or_default_toml(&paths.os_bindings_path())?;
+        if os_bindings.audio_aliases.is_empty() {
+            os_bindings.audio_aliases = default_audio_aliases();
+        }
+        if os_bindings.app_aliases.is_empty() {
+            os_bindings.app_aliases = default_app_aliases();
+        }
+        let rules_file: RulesFile = load_or_default_toml(&paths.rules_path())?;
 
         // Persist default files on first writable run so ./data/ is immediately inspectable.
         if storage_startup.handle.mode() == StorageMode::ReadWrite {
@@ -247,6 +343,9 @@ impl CoreKernel {
             }
             if !paths.os_bindings_path().exists() {
                 let _ = write_toml_atomic(&paths.os_bindings_path(), &os_bindings);
+            }
+            if !paths.rules_path().exists() {
+                let _ = write_toml_atomic(&paths.rules_path(), &rules_file);
             }
         }
 
@@ -260,6 +359,38 @@ impl CoreKernel {
             ..CoreStatusSnapshot::default()
         }));
         let crm_cache = Arc::new(RwLock::new(Vec::new()));
+        let obs_snapshot = Arc::new(RwLock::new(ObsStateSnapshot {
+            host: config.obs_host.clone(),
+            port: config.obs_port,
+            ..ObsStateSnapshot::default()
+        }));
+        let rules_cache = Arc::new(RwLock::new(rules_file.rules.clone()));
+        let rule_executions_cache = Arc::new(RwLock::new(Vec::new()));
+
+        let initial_profiles = if config.profiles.is_empty() {
+            ttl_protocol::default_context_profiles()
+        } else {
+            config.profiles.clone()
+        };
+        let profile_engine_init = ProfileEngine::new(
+            config.active_profile.clone(),
+            initial_profiles.clone(),
+            os_bindings.app_aliases.clone(),
+        );
+        let profile_snapshot = Arc::new(RwLock::new(profile_engine_init.snapshot()));
+
+        // Start dedicated CPU worker thread for cross-platform audio routing & offline Piper TTS.
+        let health_bus = bus.clone();
+        let audio_engine = AudioTtsEngine::start(
+            paths.root().to_path_buf(),
+            paths.tts_models_dir(),
+            os_bindings.audio_aliases.clone(),
+            config.tts_default_voice.clone(),
+            Arc::new(move |health| {
+                health_bus.emit(EventSource::Synthetic, CoreEvent::SystemHealth(Box::new(health)));
+            }),
+        );
+        let audio_handle = audio_engine.handle();
 
         // Broadcast startup health alerts so any already-attached subscribers observe them.
         for alert in &storage_startup.startup_alerts {
@@ -278,6 +409,11 @@ impl CoreKernel {
             startup_alerts: Arc::new(storage_startup.startup_alerts),
             status: Arc::clone(&status),
             crm_cache: Arc::clone(&crm_cache),
+            obs_snapshot: Arc::clone(&obs_snapshot),
+            audio: audio_handle.clone(),
+            rules_cache: Arc::clone(&rules_cache),
+            rule_executions_cache: Arc::clone(&rule_executions_cache),
+            profile_snapshot: Arc::clone(&profile_snapshot),
             cancel: cancel.clone(),
         };
 
@@ -294,6 +430,15 @@ impl CoreKernel {
             ingest_config,
             status,
             crm_cache,
+            obs_snapshot,
+            audio: audio_handle,
+            os_bindings: os_bindings.clone(),
+            initial_rules: rules_file.rules,
+            rules_cache,
+            rule_executions_cache,
+            initial_profile_id: config.active_profile.clone(),
+            initial_profiles,
+            profile_snapshot,
             cancel,
         };
         tasks.spawn(async move {
@@ -304,6 +449,7 @@ impl CoreKernel {
             handle,
             config,
             os_bindings,
+            audio_engine: Some(audio_engine),
             tasks,
         })
     }
@@ -326,7 +472,8 @@ impl CoreKernel {
         &self.os_bindings
     }
 
-    /// Cooperatively cancels all tasks, awaits `JoinSet` drainage, and closes SQLite.
+    /// Cooperatively cancels all tasks, awaits `JoinSet` drainage, stops the audio
+    /// worker thread, and closes SQLite.
     pub async fn shutdown(mut self) {
         info!("Shutting down CoreKernel");
         self.handle.cancel.cancel();
@@ -334,6 +481,9 @@ impl CoreKernel {
             if let Err(err) = joined {
                 warn!(error = %err, "Background task exited abnormally during shutdown");
             }
+        }
+        if let Some(audio) = self.audio_engine.take() {
+            let _ = tokio::task::spawn_blocking(move || audio.shutdown()).await;
         }
         self.handle.storage.shutdown().await;
     }
@@ -351,6 +501,15 @@ struct RouterContext {
     ingest_config: IngestConfig,
     status: Arc<RwLock<CoreStatusSnapshot>>,
     crm_cache: Arc<RwLock<Vec<ViewerSummary>>>,
+    obs_snapshot: Arc<RwLock<ObsStateSnapshot>>,
+    audio: AudioTtsHandle,
+    os_bindings: OsBindings,
+    initial_rules: Vec<AutomationRule>,
+    rules_cache: Arc<RwLock<Vec<AutomationRule>>>,
+    rule_executions_cache: Arc<RwLock<Vec<RuleExecutionRecord>>>,
+    initial_profile_id: String,
+    initial_profiles: Vec<ttl_protocol::ContextProfileConfig>,
+    profile_snapshot: Arc<RwLock<ProfileStateSnapshot>>,
     cancel: CancellationToken,
 }
 
@@ -361,19 +520,55 @@ async fn run_command_router(
 ) {
     let mut emitter = SyntheticEmitter::new();
     let mut automod = AutoModEngine::new(ctx.automod_config.clone(), ctx.custom_commands.clone());
+    let mut rule_engine = RuleEngine::new(ctx.initial_rules.clone());
+    let mut profile_engine = ProfileEngine::new(
+        ctx.initial_profile_id.clone(),
+        ctx.initial_profiles.clone(),
+        ctx.os_bindings.app_aliases.clone(),
+    );
     let mut recorder: Option<SessionRecorder> = None;
     let mut active_replay_cancel: Option<CancellationToken> = None;
     let mut active_ingest_cancel: Option<CancellationToken> = None;
     let mut active_dispatcher: Option<Arc<ActionDispatcher>> = None;
+    let mut active_obs_cancel: Option<CancellationToken> = None;
+    let mut active_obs_cmd_tx: Option<mpsc::Sender<ObsCommand>> = None;
     let mut child_tasks: JoinSet<()> = JoinSet::new();
     let mut bus_rx = ctx.bus.subscribe();
 
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<CoreEvent>(INGEST_EVENT_CHANNEL_CAPACITY);
+    let (obs_event_tx, mut obs_event_rx) = mpsc::channel::<ObsClientEvent>(OBS_EVENT_CHANNEL_CAPACITY);
+    let (proc_tx, mut proc_rx) = mpsc::channel::<Vec<String>>(4);
     let (state_tx, mut state_rx) = watch::channel(ConnectionState::Disconnected);
     let mut active_room_handle = "@creator".to_owned();
     let mut active_room_id: Option<String> = None;
     let mut last_crm_query = ViewerQuery::default();
     let session_started_at = Utc::now();
+
+    // 1 Hz cross-platform OS process detector running on blocking pool (zero blocking on Tokio workers).
+    let proc_cancel = ctx.cancel.child_token();
+    child_tasks.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let scanner = Arc::new(std::sync::Mutex::new(SafeProcessScanner::new()));
+        loop {
+            tokio::select! {
+                () = proc_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    let scanner_clone = Arc::clone(&scanner);
+                    if let Ok(names) = tokio::task::spawn_blocking(move || {
+                        scanner_clone
+                            .lock()
+                            .map(|mut s| s.scan_process_names())
+                            .unwrap_or_default()
+                    })
+                    .await
+                    {
+                        let _ = proc_tx.try_send(names);
+                    }
+                }
+            }
+        }
+    });
 
     // Seed initial CRM cache on startup so the UI immediately shows persisted viewers.
     if let Ok(initial_viewers) = ctx.storage.query_viewers(last_crm_query.clone()).await
@@ -386,6 +581,31 @@ async fn run_command_router(
         tokio::select! {
             () = ctx.cancel.cancelled() => {
                 break;
+            }
+            Some(process_names) = proc_rx.recv() => {
+                let now = Instant::now();
+                let switched = profile_engine
+                    .observe_running_processes(&process_names, now)
+                    .or_else(|| profile_engine.tick(now));
+                sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                if let Some(ev) = switched {
+                    emit_profile_switch(&ctx.bus, &ev);
+                }
+            }
+            Some(obs_ev) = obs_event_rx.recv() => {
+                match obs_ev {
+                    ObsClientEvent::SceneChanged(scene) => {
+                        let switched = profile_engine.observe_obs_scene(&scene, Instant::now());
+                        sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                        if let Some(ev) = switched {
+                            emit_profile_switch(&ctx.bus, &ev);
+                        }
+                    }
+                    ObsClientEvent::Health(health) => {
+                        ctx.bus.emit(EventSource::Synthetic, CoreEvent::SystemHealth(Box::new(health)));
+                    }
+                    ObsClientEvent::TelemetryUpdated(_) | ObsClientEvent::StateChanged(_) => {}
+                }
             }
             Ok(()) = state_rx.changed() => {
                 let latest = state_rx.borrow().clone();
@@ -400,7 +620,27 @@ async fn run_command_router(
                 }
             }
             Some(auth_req) = auth_rx.recv() => {
-                let (backend, dispatcher) = match auth_req {
+                match auth_req {
+                    AuthActivationRequest::ConnectObs { host, port, password } => {
+                        if let Some(prev) = active_obs_cancel.take() {
+                            prev.cancel();
+                        }
+                        let obs_cancel = ctx.cancel.child_token();
+                        active_obs_cancel = Some(obs_cancel.clone());
+                        let (cmd_tx, cmd_rx) = mpsc::channel(OBS_CMD_CHANNEL_CAPACITY);
+                        active_obs_cmd_tx = Some(cmd_tx);
+                        let cfg = ObsClientConfig {
+                            host,
+                            port,
+                            password: password.map(|p| Zeroizing::new(p.as_str().to_owned())),
+                            telemetry_interval: Duration::from_secs(1),
+                        };
+                        let snap = Arc::clone(&ctx.obs_snapshot);
+                        let ev_tx = obs_event_tx.clone();
+                        child_tasks.spawn(async move {
+                            ObsClient::run(cfg, cmd_rx, snap, ev_tx, obs_cancel).await;
+                        });
+                    }
                     AuthActivationRequest::WithCredentials { backend, creds } => {
                         let cookies = AuthSessionCookies::new(
                             creds.session_id.clone(),
@@ -411,30 +651,46 @@ async fn run_command_router(
                             transport,
                             Some(ingest_tx.clone()),
                         ));
-                        (backend, dispatcher)
+                        let cb_state = dispatcher.circuit_breaker_state();
+                        active_dispatcher = Some(dispatcher);
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            guard.circuit_breaker_state = cb_state;
+                        }
+                        ctx.bus.emit(
+                            EventSource::Synthetic,
+                            CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                subsystem: HealthSubsystem::TikTokIngest,
+                                severity: HealthSeverity::Info,
+                                code: "AUTH_MODE_ENABLED".to_owned(),
+                                message: format!(
+                                    "Authenticated outbound actions enabled (backend={}).",
+                                    backend.as_str()
+                                ),
+                            })),
+                        );
                     }
                     AuthActivationRequest::WithCustomDispatcher { backend, dispatcher } => {
-                        (backend, dispatcher)
+                        let cb_state = dispatcher.circuit_breaker_state();
+                        active_dispatcher = Some(dispatcher);
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                            guard.circuit_breaker_state = cb_state;
+                        }
+                        ctx.bus.emit(
+                            EventSource::Synthetic,
+                            CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                subsystem: HealthSubsystem::TikTokIngest,
+                                severity: HealthSeverity::Info,
+                                code: "AUTH_MODE_ENABLED".to_owned(),
+                                message: format!(
+                                    "Authenticated outbound actions enabled (backend={}).",
+                                    backend.as_str()
+                                ),
+                            })),
+                        );
                     }
-                };
-                let cb_state = dispatcher.circuit_breaker_state();
-                active_dispatcher = Some(dispatcher);
-                if let Ok(mut guard) = ctx.status.write() {
-                    guard.auth_mode = AuthSessionMode::Authenticated { backend };
-                    guard.circuit_breaker_state = cb_state;
                 }
-                ctx.bus.emit(
-                    EventSource::Synthetic,
-                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                        subsystem: HealthSubsystem::TikTokIngest,
-                        severity: HealthSeverity::Info,
-                        code: "AUTH_MODE_ENABLED".to_owned(),
-                        message: format!(
-                            "Authenticated outbound actions enabled (backend={}).",
-                            backend.as_str()
-                        ),
-                    })),
-                );
             }
             Some(raw_live_event) = ingest_rx.recv() => {
                 // Keep CircuitBreaker status snapshot synced whenever health events arrive.
@@ -467,6 +723,22 @@ async fn run_command_router(
                     run_automod_pipeline(&mut mod_ctx, enriched).await
                 };
                 sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+
+                // Stage 6: Automation Rule Engine
+                let actions = rule_engine.evaluate(
+                    &processed,
+                    profile_engine.active_profile_id(),
+                    Utc::now(),
+                );
+                sync_rule_executions(&rule_engine, &ctx.rule_executions_cache);
+                dispatch_rule_actions(
+                    actions,
+                    active_obs_cmd_tx.as_ref(),
+                    &ctx.audio,
+                    &ctx.bus,
+                    &ctx.cancel,
+                )
+                .await;
 
                 // Stage 7: Event Bus broadcast & recording
                 ctx.bus.emit(EventSource::Live, processed);
@@ -613,6 +885,21 @@ async fn run_command_router(
                                 run_automod_pipeline(&mut mod_ctx, enriched).await
                             };
                             sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                            // Stage 6: Automation Rule Engine on synthetic events
+                            let actions = rule_engine.evaluate(
+                                &processed,
+                                profile_engine.active_profile_id(),
+                                Utc::now(),
+                            );
+                            sync_rule_executions(&rule_engine, &ctx.rule_executions_cache);
+                            dispatch_rule_actions(
+                                actions,
+                                active_obs_cmd_tx.as_ref(),
+                                &ctx.audio,
+                                &ctx.bus,
+                                &ctx.cancel,
+                            )
+                            .await;
                             ctx.bus.emit(EventSource::Synthetic, processed);
                         }
                     }
@@ -917,6 +1204,139 @@ async fn run_command_router(
                             })),
                         );
                     }
+                    CoreCommand::ConnectObs { host, port } => {
+                        if let Some(prev) = active_obs_cancel.take() {
+                            prev.cancel();
+                        }
+                        let obs_cancel = ctx.cancel.child_token();
+                        active_obs_cancel = Some(obs_cancel.clone());
+                        let (cmd_tx, cmd_rx) = mpsc::channel(OBS_CMD_CHANNEL_CAPACITY);
+                        active_obs_cmd_tx = Some(cmd_tx);
+                        // Load password from OS keyring if available (never from config.toml).
+                        let password = OsKeyringStore::default()
+                            .load_obs_password()
+                            .ok()
+                            .flatten()
+                            .map(|p| Zeroizing::new(p.as_str().to_owned()));
+                        let cfg = ObsClientConfig {
+                            host,
+                            port,
+                            password,
+                            telemetry_interval: Duration::from_secs(1),
+                        };
+                        let snap = Arc::clone(&ctx.obs_snapshot);
+                        let ev_tx = obs_event_tx.clone();
+                        child_tasks.spawn(async move {
+                            ObsClient::run(cfg, cmd_rx, snap, ev_tx, obs_cancel).await;
+                        });
+                    }
+                    CoreCommand::DisconnectObs => {
+                        if let Some(prev) = active_obs_cancel.take() {
+                            prev.cancel();
+                        }
+                        active_obs_cmd_tx = None;
+                        if let Ok(mut guard) = ctx.obs_snapshot.write() {
+                            guard.connection_state = ObsConnectionState::Disconnected;
+                        }
+                    }
+                    CoreCommand::ObsControl { command } => {
+                        if let Some(tx) = &active_obs_cmd_tx {
+                            if tx.send(command).await.is_err() {
+                                warn!("OBS command channel closed");
+                            }
+                        } else {
+                            warn!("Ignored ObsControl command while OBS is disconnected");
+                        }
+                    }
+                    CoreCommand::UpdateAudioAlias { alias, binding } => {
+                        ctx.audio.update_alias(alias.clone(), binding.clone());
+                        ctx.os_bindings.audio_aliases.insert(alias, binding);
+                        if ctx.storage.mode() == StorageMode::ReadWrite {
+                            let _ = write_toml_atomic(&ctx.paths.os_bindings_path(), &ctx.os_bindings);
+                        }
+                    }
+                    CoreCommand::RefreshAudioDevices => {
+                        ctx.audio.refresh_devices_and_voices();
+                    }
+                    CoreCommand::TtsSpeak {
+                        alias,
+                        voice,
+                        text,
+                        priority,
+                    } => {
+                        let _ = ctx.audio.enqueue_tts(alias, voice, &text, priority);
+                    }
+                    CoreCommand::TtsSkipCurrent => {
+                        ctx.audio.skip_current();
+                    }
+                    CoreCommand::TtsFlushQueue => {
+                        let _ = ctx.audio.flush_queue();
+                    }
+                    CoreCommand::TtsToggleMute => {
+                        let _ = ctx.audio.toggle_mute();
+                    }
+                    CoreCommand::TtsSetDefaultVoice { voice } => {
+                        ctx.audio.set_default_voice(voice);
+                    }
+                    CoreCommand::PlaySfx {
+                        alias,
+                        file,
+                        volume,
+                    } => {
+                        let _ = ctx.audio.play_sfx(alias, &file, volume);
+                    }
+                    CoreCommand::SaveRules { rules } => {
+                        rule_engine.replace_rules(rules.clone());
+                        if let Ok(mut guard) = ctx.rules_cache.write() {
+                            *guard = rules.clone();
+                        }
+                        if ctx.storage.mode() == StorageMode::ReadWrite {
+                            let file = RulesFile { rules };
+                            if let Err(err) = write_toml_atomic(&ctx.paths.rules_path(), &file) {
+                                warn!(error = %err, "Failed persisting ./data/rules.toml");
+                            }
+                        }
+                    }
+                    CoreCommand::ToggleRule { rule_id, enabled } => {
+                        if rule_engine.set_rule_enabled(&rule_id, enabled) {
+                            let rules = rule_engine.rules().to_vec();
+                            if let Ok(mut guard) = ctx.rules_cache.write() {
+                                *guard = rules.clone();
+                            }
+                            if ctx.storage.mode() == StorageMode::ReadWrite {
+                                let _ = write_toml_atomic(
+                                    &ctx.paths.rules_path(),
+                                    &RulesFile { rules },
+                                );
+                            }
+                        }
+                    }
+                    CoreCommand::TestRule { rule_id } => {
+                        let actions = rule_engine.test_rule(&rule_id, Utc::now());
+                        sync_rule_executions(&rule_engine, &ctx.rule_executions_cache);
+                        dispatch_rule_actions(
+                            actions,
+                            active_obs_cmd_tx.as_ref(),
+                            &ctx.audio,
+                            &ctx.bus,
+                            &ctx.cancel,
+                        )
+                        .await;
+                    }
+                    CoreCommand::SetActiveProfile { profile_id } => {
+                        if let Some(ev) = profile_engine.set_active_profile_manual(&profile_id) {
+                            sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                            emit_profile_switch(&ctx.bus, &ev);
+                        }
+                    }
+                    CoreCommand::SetProfileManualLock { locked } => {
+                        profile_engine.set_manual_lock(locked);
+                        sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                    }
+                    CoreCommand::UpdateContextProfiles { profiles } => {
+                        profile_engine.update_profiles(profiles);
+                        sync_profile_snapshot(&profile_engine, &ctx.profile_snapshot);
+                    }
                     CoreCommand::Shutdown => {
                         ctx.cancel.cancel();
                         break;
@@ -936,6 +1356,9 @@ async fn run_command_router(
     if let Some(prev_ingest) = active_ingest_cancel.take() {
         prev_ingest.cancel();
     }
+    if let Some(prev_obs) = active_obs_cancel.take() {
+        prev_obs.cancel();
+    }
     while child_tasks.join_next().await.is_some() {}
 }
 
@@ -948,6 +1371,144 @@ fn sync_breaker_snapshot(
         .map_or(CircuitBreakerState::Closed, |d| d.circuit_breaker_state());
     if let Ok(mut guard) = status.write() {
         guard.circuit_breaker_state = cb_state;
+    }
+}
+
+fn sync_profile_snapshot(
+    profile_engine: &ProfileEngine,
+    snapshot: &Arc<RwLock<ProfileStateSnapshot>>,
+) {
+    if let Ok(mut guard) = snapshot.write() {
+        *guard = profile_engine.snapshot();
+    }
+}
+
+fn sync_rule_executions(
+    rule_engine: &RuleEngine,
+    cache: &Arc<RwLock<Vec<RuleExecutionRecord>>>,
+) {
+    if let Ok(mut guard) = cache.write() {
+        *guard = rule_engine.recent_executions();
+    }
+}
+
+fn emit_profile_switch(bus: &EventBus, ev: &crate::profiles::ProfileSwitchEvent) {
+    info!(
+        profile = %ev.profile_id,
+        layout = %ev.layout_name,
+        reason = %ev.reason,
+        "Context-Aware Profile switched atomically"
+    );
+    bus.emit(
+        EventSource::Synthetic,
+        CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+            subsystem: HealthSubsystem::ProfileEngine,
+            severity: HealthSeverity::Info,
+            code: "PROFILE_SWITCHED".to_owned(),
+            message: format!(
+                "Switched profile to '{}' (layout '{}'): {}",
+                ev.profile_id, ev.layout_name, ev.reason
+            ),
+        })),
+    );
+}
+
+async fn dispatch_rule_actions(
+    actions: Vec<DispatchedRuleAction>,
+    obs_cmd_tx: Option<&mpsc::Sender<ObsCommand>>,
+    audio: &AudioTtsHandle,
+    bus: &EventBus,
+    cancel: &CancellationToken,
+) {
+    for item in actions {
+        match item.action {
+            RuleAction::TtsSpeak {
+                alias,
+                voice,
+                template,
+                priority,
+            } => {
+                let _ = audio.enqueue_tts(alias, voice, &template, priority);
+            }
+            RuleAction::AudioPlaySfx {
+                alias,
+                file,
+                volume,
+            } => {
+                let _ = audio.play_sfx(alias, &file, volume);
+            }
+            RuleAction::ObsSwitchScene { scene } => {
+                if let Some(tx) = obs_cmd_tx {
+                    let _ = tx
+                        .send(ObsCommand::SetCurrentProgramScene { scene_name: scene })
+                        .await;
+                }
+            }
+            RuleAction::ObsToggleSource {
+                scene,
+                source,
+                visible,
+                auto_revert_sec,
+            } => {
+                if let Some(tx) = obs_cmd_tx {
+                    let _ = tx
+                        .send(ObsCommand::SetSceneItemEnabled {
+                            scene_name: scene.clone(),
+                            source_name: source.clone(),
+                            enabled: visible,
+                        })
+                        .await;
+                    if let Some(secs) = auto_revert_sec
+                        && secs > 0
+                    {
+                        drop(schedule_obs_source_auto_revert(
+                            Duration::from_secs(secs),
+                            tx.clone(),
+                            scene,
+                            source,
+                            visible,
+                            cancel.child_token(),
+                        ));
+                    }
+                }
+            }
+            RuleAction::ObsSetMute { input, muted } => {
+                if let Some(tx) = obs_cmd_tx {
+                    let _ = tx
+                        .send(ObsCommand::SetInputMute {
+                            input_name: input,
+                            muted,
+                        })
+                        .await;
+                }
+            }
+            RuleAction::AddonDispatch {
+                addon_id,
+                action,
+                params,
+            } => {
+                // Clean M5 extension hook: out-of-process addon IPC arrives in Milestone 5.
+                debug!(
+                    rule_id = %item.rule_id,
+                    addon_id = %addon_id,
+                    action = %action,
+                    params = %params,
+                    "M5 addon_dispatch hook invoked (stubbed in M4)"
+                );
+                bus.emit(
+                    EventSource::Synthetic,
+                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                        subsystem: HealthSubsystem::RuleEngine,
+                        severity: HealthSeverity::Info,
+                        code: "ADDON_DISPATCH_STUB".to_owned(),
+                        message: format!(
+                            "Rule '{}' queued addon_dispatch '{addon_id}.{action}' (M5 hook).",
+                            item.rule_id
+                        ),
+                    })),
+                );
+            }
+        }
     }
 }
 
