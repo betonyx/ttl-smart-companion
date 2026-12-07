@@ -7,17 +7,28 @@
 //! - Type-state [`IngestSession<ReadOnly>`] and SRS 4.4 connection lifecycle state machine
 //! - Jittered exponential backoff (`1s` -> `2x` -> `60s` cap, `±20%` jitter)
 
+pub mod actions;
 pub mod backoff;
+pub mod circuit_breaker;
 pub mod error;
 pub mod proto;
+pub mod rate_limiter;
 pub mod session;
 pub mod signer;
 
+pub use actions::{
+    ActionDispatcher, ActionTransport, AuthSessionCookies, HttpActionTransport,
+    MockActionTransport,
+};
 pub use backoff::{
     DEFAULT_HEALTHY_RESET, DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, ExponentialBackoff,
     JITTER_FRACTION,
 };
-pub use error::{IngestError, SignerError};
+pub use circuit_breaker::{
+    BreakerPermit, CircuitBreaker, INITIAL_COOLDOWN, MAX_COOLDOWN, TRANSIENT_FAILURE_THRESHOLD,
+    TRANSIENT_FAILURE_WINDOW, TripSignal,
+};
+pub use error::{ActionError, IngestError, SignerError};
 pub use proto::{
     DecodedFrame, GiftInfo, PushFrame, PushHeader, RoomUserRank, UserAttributes, UserBadge,
     WebcastBattleMessage, WebcastChatMessage, WebcastCommon, WebcastGiftMessage,
@@ -25,7 +36,8 @@ pub use proto::{
     WebcastPollMessage, WebcastPollOption, WebcastResponse, WebcastRoomUserSeqMessage,
     WebcastSocialMessage, WebcastUser, build_heartbeat_frame, decode_push_frame,
 };
-pub use session::{IngestConfig, IngestSession, ReadOnly};
+pub use rate_limiter::{ActionClass, EnqueueOutcome, OutboundRateLimiter};
+pub use session::{Authenticated, IngestConfig, IngestSession, ReadOnly};
 pub use signer::{
     HttpSignatureProvider, MockSignatureProvider, SignatureProvider, SignedSessionParams,
     normalize_room_handle,

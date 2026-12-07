@@ -14,14 +14,16 @@ use rusqlite::{Connection, OpenFlags, params};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use ttl_protocol::{
-    EventSource, HealthSeverity, HealthSubsystem, StorageMode, SystemHealthEvent, TagSource,
-    ViewerId, ViewerProfile, ViewerQuery, ViewerSnapshot, ViewerSummary,
+    EventSource, HealthSeverity, HealthSubsystem, ModerationAuditEntry, StorageMode,
+    SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSnapshot,
+    ViewerSummary,
 };
 use uuid::Uuid;
 
 use crate::crm::{self, ViewerEventUpdate};
 use crate::error::{StorageError, StorageResult};
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL};
+use crate::moderation;
 use crate::paths::DataPaths;
 
 const ACTOR_CHANNEL_CAPACITY: usize = 128;
@@ -128,6 +130,31 @@ enum StorageRequest {
     ListSessions {
         limit: u32,
         reply: oneshot::Sender<StorageResult<Vec<SessionRecord>>>,
+    },
+    InsertModerationAudit {
+        entry: Box<ModerationAuditEntry>,
+        troll_strike_threshold: u64,
+        reply: oneshot::Sender<StorageResult<bool>>,
+    },
+    QueryModerationAudit {
+        limit: u32,
+        reply: oneshot::Sender<StorageResult<Vec<ModerationAuditEntry>>>,
+    },
+    GetModerationAuditEntry {
+        audit_id: Uuid,
+        reply: oneshot::Sender<StorageResult<Option<ModerationAuditEntry>>>,
+    },
+    MarkModerationUndone {
+        audit_id: Uuid,
+        reply: oneshot::Sender<StorageResult<bool>>,
+    },
+    SetLocalModWhitelist {
+        user_id: ViewerId,
+        whitelisted: bool,
+        reply: oneshot::Sender<StorageResult<()>>,
+    },
+    ListWhitelistedMods {
+        reply: oneshot::Sender<StorageResult<Vec<ViewerSummary>>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -401,6 +428,90 @@ impl StorageHandle {
         rx.await.map_err(|_| StorageError::ActorClosed)?
     }
 
+    /// Inserts a moderation audit record into `moderation_audit_log` and applies the
+    /// automatic `Troll` CRM tag if applied strikes reach `troll_strike_threshold`.
+    /// Returns `Ok(true)` if the `Troll` tag was newly applied.
+    pub async fn insert_moderation_audit(
+        &self,
+        entry: ModerationAuditEntry,
+        troll_strike_threshold: u64,
+    ) -> StorageResult<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::InsertModerationAudit {
+                entry: Box::new(entry),
+                troll_strike_threshold,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Queries recent moderation audit entries ordered newest first.
+    pub async fn query_moderation_audit(
+        &self,
+        limit: u32,
+    ) -> StorageResult<Vec<ModerationAuditEntry>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::QueryModerationAudit { limit, reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Fetches a single moderation audit entry by UUID.
+    pub async fn get_moderation_audit_entry(
+        &self,
+        audit_id: Uuid,
+    ) -> StorageResult<Option<ModerationAuditEntry>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::GetModerationAuditEntry { audit_id, reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Marks an existing moderation audit entry as `undone`.
+    pub async fn mark_moderation_undone(&self, audit_id: Uuid) -> StorageResult<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::MarkModerationUndone { audit_id, reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Toggles `viewers.is_local_mod_whitelisted` strictly by immutable `user_id`.
+    pub async fn set_local_mod_whitelisted(
+        &self,
+        user_id: ViewerId,
+        whitelisted: bool,
+    ) -> StorageResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::SetLocalModWhitelist {
+                user_id,
+                whitelisted,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
+    /// Lists all locally whitelisted moderators.
+    pub async fn list_whitelisted_mods(&self) -> StorageResult<Vec<ViewerSummary>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StorageRequest::ListWhitelistedMods { reply })
+            .await
+            .map_err(|_| StorageError::ActorClosed)?;
+        rx.await.map_err(|_| StorageError::ActorClosed)?
+    }
+
     /// Gracefully shuts down the dedicated SQLite actor thread and closes the connection.
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
@@ -530,6 +641,65 @@ fn run_actor_loop(
             StorageRequest::ListSessions { limit, reply } => {
                 let res = match &conn_opt {
                     Some(conn) => query_sessions(conn, limit),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::InsertModerationAudit {
+                entry,
+                troll_strike_threshold,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    moderation::insert_moderation_audit(conn, &entry, troll_strike_threshold)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::QueryModerationAudit { limit, reply } => {
+                let res = match &conn_opt {
+                    Some(conn) => moderation::query_moderation_audit(conn, limit),
+                    None => Ok(Vec::new()),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::GetModerationAuditEntry { audit_id, reply } => {
+                let res = match &conn_opt {
+                    Some(conn) => moderation::get_moderation_audit_entry(conn, audit_id),
+                    None => Ok(None),
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::MarkModerationUndone { audit_id, reply } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    moderation::mark_moderation_undone(conn, audit_id)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::SetLocalModWhitelist {
+                user_id,
+                whitelisted,
+                reply,
+            } => {
+                let res = if mode == StorageMode::ReadOnlyDegraded {
+                    Err(StorageError::ReadOnlyDegraded)
+                } else if let Some(conn) = &conn_opt {
+                    moderation::set_local_mod_whitelisted(conn, &user_id, whitelisted)
+                } else {
+                    Err(StorageError::ReadOnlyDegraded)
+                };
+                let _ = reply.send(res);
+            }
+            StorageRequest::ListWhitelistedMods { reply } => {
+                let res = match &conn_opt {
+                    Some(conn) => moderation::list_whitelisted_mods(conn),
                     None => Ok(Vec::new()),
                 };
                 let _ = reply.send(res);
@@ -1003,6 +1173,7 @@ mod tests {
             regular_message_threshold: 2,
             regular_session_threshold: 3,
             vip_coins_threshold: 500,
+            troll_strike_threshold: 3,
         };
 
         let base_viewer = ViewerSnapshot {
@@ -1151,5 +1322,107 @@ mod tests {
         assert!(!after_remove.summary.tags.iter().any(|t| t.tag == "Artist"));
 
         reopened.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn moderation_audit_log_undo_whitelist_and_troll_auto_tag() {
+        use ttl_protocol::{ModerationActionKind, ModerationActorType, ModerationStatus};
+
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path());
+        let startup = StorageHandle::open(paths, StorageOpenOptions::default()).unwrap();
+
+        let target = ViewerId::new("99001");
+        let mod_user = ViewerId::new("99002");
+
+        // Toggle local mod whitelist by immutable user_id.
+        startup
+            .handle
+            .set_local_mod_whitelisted(mod_user.clone(), true)
+            .await
+            .unwrap();
+        let mods = startup.handle.list_whitelisted_mods().await.unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].user_id, mod_user);
+        assert!(mods[0].is_local_mod_whitelisted);
+
+        // Insert 2 applied mute strikes with troll_strike_threshold = 2.
+        let audit_1 = Uuid::now_v7();
+        let applied_troll_1 = startup
+            .handle
+            .insert_moderation_audit(
+                ModerationAuditEntry {
+                    audit_id: audit_1,
+                    session_id: None,
+                    timestamp_utc: Utc::now(),
+                    actor_user_id: "system:automod".to_owned(),
+                    actor_type: ModerationActorType::Automod,
+                    target_user_id: target.clone(),
+                    action: ModerationActionKind::Mute,
+                    duration_sec: Some(300),
+                    reason: "Spam strike 1".to_owned(),
+                    trigger_message_id: Some("m1".to_owned()),
+                    status: ModerationStatus::Applied,
+                    error_detail: None,
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        assert!(!applied_troll_1);
+
+        let audit_2 = Uuid::now_v7();
+        let applied_troll_2 = startup
+            .handle
+            .insert_moderation_audit(
+                ModerationAuditEntry {
+                    audit_id: audit_2,
+                    session_id: None,
+                    timestamp_utc: Utc::now(),
+                    actor_user_id: mod_user.to_string(),
+                    actor_type: ModerationActorType::LocalWhitelist,
+                    target_user_id: target.clone(),
+                    action: ModerationActionKind::Mute,
+                    duration_sec: Some(600),
+                    reason: "Spam strike 2".to_owned(),
+                    trigger_message_id: Some("m2".to_owned()),
+                    status: ModerationStatus::Applied,
+                    error_detail: None,
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        assert!(applied_troll_2);
+
+        // Verify Troll auto-tag applied to target viewer.
+        let profile = startup
+            .handle
+            .get_viewer_profile(target.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            profile
+                .summary
+                .tags
+                .iter()
+                .any(|t| t.tag == "Troll" && t.source == TagSource::Auto)
+        );
+
+        // Mark audit_2 undone and verify status update.
+        assert!(startup.handle.mark_moderation_undone(audit_2).await.unwrap());
+        let fetched = startup
+            .handle
+            .get_moderation_audit_entry(audit_2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.status, ModerationStatus::Undone);
+
+        let recent = startup.handle.query_moderation_audit(10).await.unwrap();
+        assert_eq!(recent.len(), 2);
+
+        startup.handle.shutdown().await;
     }
 }

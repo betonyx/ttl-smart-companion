@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use ttl_protocol::CrmAutoTagConfig;
+use ttl_protocol::{AuthBackend, AutoModConfig, CrmAutoTagConfig, CustomCommandConfig};
 
 use crate::error::{StorageError, StorageResult};
 
@@ -17,8 +17,9 @@ pub const DEFAULT_SIGNER_URL: &str = "https://tiktok.eulerstream.com/webcast/fet
 
 /// Portable application configuration stored at `./data/config.toml`.
 ///
-/// Contains only OS-agnostic settings safe to share across Windows and Linux.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Contains only OS-agnostic, non-sensitive settings safe to share across Windows and Linux.
+/// Session credentials (`sessionid`, `tt-target-idc`) are NEVER stored here (`R.02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// Active UI locale tag (e.g. `en-US`, `es-MX`).
@@ -31,8 +32,16 @@ pub struct AppConfig {
     pub signer_url: String,
     /// Last entered TikTok Live room `@handle`.
     pub last_room_handle: String,
-    /// Thresholds for automatic Viewer CRM tags (`Regular`, `VIP`).
+    /// Thresholds for automatic Viewer CRM tags (`Regular`, `VIP`, `Troll`).
     pub crm_auto_tags: CrmAutoTagConfig,
+    /// Local AutoMod anti-spam filter settings.
+    pub automod: AutoModConfig,
+    /// User-defined chat text commands (Stage 5).
+    pub custom_commands: Vec<CustomCommandConfig>,
+    /// Explicit opt-in flag for authenticated TikTok outbound actions (default `false`, `R.01`).
+    pub auth_enabled: bool,
+    /// Preferred credential storage backend (`os_keyring` default, `encrypted_vault` opt-in, `R.02`).
+    pub auth_backend: AuthBackend,
 }
 
 impl Default for AppConfig {
@@ -44,6 +53,10 @@ impl Default for AppConfig {
             signer_url: DEFAULT_SIGNER_URL.to_owned(),
             last_room_handle: "@creator".to_owned(),
             crm_auto_tags: CrmAutoTagConfig::default(),
+            automod: AutoModConfig::default(),
+            custom_commands: Vec::new(),
+            auth_enabled: false,
+            auth_backend: AuthBackend::OsKeyring,
         }
     }
 }

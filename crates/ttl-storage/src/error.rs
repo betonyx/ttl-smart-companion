@@ -59,6 +59,14 @@ pub enum StorageError {
     /// The dedicated SQLite actor thread terminated unexpectedly.
     #[error("SQLite writer actor channel closed")]
     ActorClosed,
+
+    /// OS native credential store (`keyring`) operation failed.
+    #[error("OS credential store error: {0}")]
+    Keyring(String),
+
+    /// Encrypted dual-boot credential vault error (invalid passphrase, corrupted file, or crypto error).
+    #[error("credential vault error: {0}")]
+    Vault(String),
 }
 
 impl From<rusqlite::Error> for StorageError {

@@ -10,7 +10,8 @@ use tokio::sync::broadcast::error::RecvError;
 use ttl_core::CoreHandle;
 use ttl_protocol::{
     BattleUpdateEvent, CoreEvent, EventEnvelope, EventSource, GiftEvent, GoalUpdateEvent,
-    PollUpdateEvent, SystemHealthEvent, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
+    ModerationAuditEntry, PollUpdateEvent, SystemHealthEvent, ViewerId, ViewerProfile, ViewerQuery,
+    ViewerSummary,
 };
 
 const MAX_FEED_EVENTS: usize = 500;
@@ -79,6 +80,10 @@ pub struct UiSharedState {
     pub selected_viewer_profile: Option<ViewerProfile>,
     /// Whether an async CRM query is currently in flight.
     pub crm_loading: bool,
+    /// Recent moderation audit entries for `core.mod_audit`.
+    pub mod_audit_entries: Vec<ModerationAuditEntry>,
+    /// Locally whitelisted moderators loaded from SQLite.
+    pub whitelisted_mods: Vec<ViewerSummary>,
 }
 
 impl UiSharedState {
@@ -138,6 +143,34 @@ impl UiSharedState {
             }
             CoreEvent::SystemHealth(health) => {
                 self.push_health(envelope.timestamp_utc, (**health).clone());
+            }
+            CoreEvent::ModerationAction(mod_act) => {
+                if let Some(existing) = self
+                    .mod_audit_entries
+                    .iter_mut()
+                    .find(|e| e.audit_id == mod_act.audit_id)
+                {
+                    existing.status = mod_act.status;
+                } else {
+                    self.mod_audit_entries.insert(
+                        0,
+                        ModerationAuditEntry {
+                            audit_id: mod_act.audit_id,
+                            session_id: Some(envelope.session_id),
+                            timestamp_utc: envelope.timestamp_utc,
+                            actor_user_id: mod_act.actor_user_id.clone(),
+                            actor_type: mod_act.actor_type,
+                            target_user_id: mod_act.target_user_id.clone(),
+                            action: mod_act.action,
+                            duration_sec: mod_act.duration_sec,
+                            reason: mod_act.reason.clone(),
+                            trigger_message_id: None,
+                            status: mod_act.status,
+                            error_detail: None,
+                        },
+                    );
+                    self.mod_audit_entries.truncate(200);
+                }
             }
             _ => {}
         }
@@ -259,6 +292,25 @@ pub fn spawn_viewer_profile_load(
         let profile = core.get_viewer_profile(user_id).await.ok().flatten();
         if let Ok(mut guard) = shared.lock() {
             guard.selected_viewer_profile = profile;
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Triggers an asynchronous load of recent moderation audit entries and whitelisted mods.
+pub fn spawn_mod_audit_refresh(
+    rt: &TokioHandle,
+    core: &CoreHandle,
+    shared: Arc<Mutex<UiSharedState>>,
+    ctx: egui::Context,
+) {
+    let core = core.clone();
+    rt.spawn(async move {
+        let audits = core.query_moderation_audit(100).await.unwrap_or_default();
+        let mods = core.list_whitelisted_mods().await.unwrap_or_default();
+        if let Ok(mut guard) = shared.lock() {
+            guard.mod_audit_entries = audits;
+            guard.whitelisted_mods = mods;
         }
         ctx.request_repaint();
     });

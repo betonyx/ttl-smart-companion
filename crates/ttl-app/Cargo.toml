@@ -24,6 +24,8 @@ tracing-subscriber.workspace = true
 ttl-core.workspace = true
 ttl-protocol.workspace = true
 ttl-storage.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

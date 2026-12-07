@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod crm;
 pub mod events;
+pub mod moderation;
 pub mod panel;
 pub mod replay;
 
@@ -21,6 +22,10 @@ pub use events::{
     HealthSubsystem, JoinEvent, LikeBatchEvent, ModerationActionEvent, ModerationActionKind,
     ModerationActorType, ModerationStatus, PollOption, PollStatus, PollUpdateEvent, ShareEvent,
     StorageMode, SystemHealthEvent, ViewerCountEvent, ViewerId, ViewerSnapshot,
+};
+pub use moderation::{
+    AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, CircuitBreakerState,
+    CustomCommandConfig, ModerationAuditEntry, OutboundAction,
 };
 pub use panel::{PanelId, PanelIdError};
 pub use replay::{REPLAY_SCHEMA_VERSION, ReplayRecord, SessionHeaderRecord};

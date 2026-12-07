@@ -1,9 +1,11 @@
 //! Inbound commands routed into `ttl-core` over the bounded command channel.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::crm::ViewerQuery;
-use crate::events::ViewerId;
+use crate::events::{ModerationActionKind, ViewerId};
+use crate::moderation::{AutoModConfig, CustomCommandConfig};
 
 /// Category of synthetic event to emit for offline verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,6 +94,48 @@ pub enum CoreCommand {
     },
     /// Cancel any in-progress offline session replay.
     StopReplay,
+    /// Undo a previously recorded moderation action (marks audit entry undone and dispatches unmute if applicable).
+    UndoModerationAction {
+        /// UUIDv7 audit record identifier to undo.
+        audit_id: Uuid,
+    },
+    /// Manually reset a tripped outbound Circuit Breaker back to `Closed`.
+    ResetCircuitBreaker,
+    /// Update the live AutoMod configuration (mode, blacklists, filters).
+    UpdateAutoModConfig {
+        /// Replacement AutoMod configuration.
+        config: Box<AutoModConfig>,
+    },
+    /// Update the live user-defined custom commands list.
+    UpdateCustomCommands {
+        /// Replacement custom commands.
+        commands: Vec<CustomCommandConfig>,
+    },
+    /// Toggle a viewer's local moderator whitelist status strictly by immutable `user_id`.
+    SetLocalModWhitelist {
+        /// Immutable target viewer ID.
+        user_id: ViewerId,
+        /// `true` to whitelist as local mod; `false` to remove.
+        whitelisted: bool,
+    },
+    /// Send an outbound chat message from the creator UI (blocked in Read-Only mode or when Circuit Breaker is Open).
+    SendChatMessage {
+        /// Chat text to post.
+        text: String,
+    },
+    /// Execute a manual moderation action from the creator UI (CRM / Audit panel).
+    ManualModerationAction {
+        /// Immutable target viewer ID.
+        target_user_id: ViewerId,
+        /// Action to execute (`Mute`, `Unmute`, `Ban`, `Clear`).
+        action: ModerationActionKind,
+        /// Optional duration in seconds for timed mutes.
+        duration_sec: Option<u32>,
+        /// Human-readable reason logged to the audit trail.
+        reason: String,
+    },
+    /// Disable authenticated outbound actions and revert to Read-Only ingestion.
+    DisableAuthenticatedSession,
     /// Request cooperative shutdown of the core microkernel.
     Shutdown,
 }

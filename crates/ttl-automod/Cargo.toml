@@ -1,0 +1,15 @@
+[package]
+name = "ttl-automod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless local AutoMod anti-spam filters, immutable-ID mod reply command parser, and custom command engine."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+regex.workspace = true
+ttl-protocol.workspace = true

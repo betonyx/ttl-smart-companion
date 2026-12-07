@@ -9,14 +9,19 @@ use egui_dock::{DockArea, DockState, Style, TabViewer};
 use tokio::runtime::Handle as TokioHandle;
 use ttl_core::{CoreHandle, MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, list_session_files};
 use ttl_protocol::{
-    BattleStatus, ConnectionState, CoreCommand, CoreEvent, EventEnvelope, EventSource, GoalType,
-    HealthSeverity, PanelId, PollStatus, StorageMode, SyntheticEventKind, TagSource, ViewerId,
-    ViewerQuery, ViewerSortBy,
+    AuthBackend, AutoModConfig, AutoModMode, BattleStatus, CircuitBreakerState, ConnectionState,
+    CoreCommand, CoreEvent, CustomCommandConfig, EventEnvelope, EventSource, GoalType,
+    HealthSeverity, ModerationActionKind, ModerationStatus, PanelId, PollStatus, StorageMode,
+    SyntheticEventKind, TagSource, ViewerId, ViewerQuery, ViewerSortBy,
 };
-use ttl_storage::{AppConfig, write_toml_atomic};
+use ttl_storage::{
+    AppConfig, EncryptedVault, OsKeyringStore, TikTokCredentials, write_toml_atomic,
+};
+use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::bridge::{
-    UiSharedState, spawn_crm_query, spawn_viewer_profile_load,
+    UiSharedState, spawn_crm_query, spawn_mod_audit_refresh, spawn_viewer_profile_load,
 };
 use crate::i18n::I18n;
 use crate::layout::{
@@ -41,6 +46,19 @@ enum UiAction {
     SaveViewerNotes { user_id: ViewerId, notes: String },
     AddViewerTag { user_id: ViewerId, tag: String },
     RemoveViewerTag { user_id: ViewerId, tag: String },
+    RefreshModAudit,
+    UndoModerationAction(Uuid),
+    ResetCircuitBreaker,
+    ApplyAutoModConfig(Box<AutoModConfig>),
+    ApplyCustomCommands(Vec<CustomCommandConfig>),
+    SetLocalModWhitelist { user_id: ViewerId, whitelisted: bool },
+    ManualModAction {
+        target_user_id: ViewerId,
+        action: ModerationActionKind,
+        duration_sec: Option<u32>,
+        reason: String,
+    },
+    SendChatMessage(String),
 }
 
 /// Top-level native `egui` application state.
@@ -67,6 +85,19 @@ pub struct TtlApp {
     crm_notes_loaded_for: Option<ViewerId>,
     crm_notes_draft: String,
     crm_new_tag_draft: String,
+    // M3 Settings & Auth UI state (sensitive drafts zeroized after save/close)
+    show_settings_window: bool,
+    auth_backend_draft: AuthBackend,
+    auth_session_id_draft: String,
+    auth_target_idc_draft: String,
+    auth_vault_passphrase_draft: String,
+    // M3 Chat reply & Mod Audit editor drafts
+    chat_reply_draft: String,
+    mod_word_draft: String,
+    mod_regex_draft: String,
+    mod_cmd_trigger_draft: String,
+    mod_cmd_response_draft: String,
+    mod_whitelist_id_draft: String,
 }
 
 impl TtlApp {
@@ -93,7 +124,7 @@ impl TtlApp {
             Some(0)
         };
 
-        // Kick off an initial non-blocking Viewer CRM load.
+        // Kick off initial non-blocking Viewer CRM and Moderation Audit loads.
         spawn_crm_query(
             &rt,
             &core,
@@ -101,6 +132,7 @@ impl TtlApp {
             cc.egui_ctx.clone(),
             ViewerQuery::default(),
         );
+        spawn_mod_audit_refresh(&rt, &core, Arc::clone(&shared), cc.egui_ctx.clone());
 
         let room_handle_input = if config.last_room_handle.trim().is_empty() {
             "@creator".to_owned()
@@ -108,6 +140,7 @@ impl TtlApp {
             config.last_room_handle.clone()
         };
         let signer_url_input = config.signer_url.clone();
+        let auth_backend_draft = config.auth_backend;
 
         Self {
             core,
@@ -131,6 +164,17 @@ impl TtlApp {
             crm_notes_loaded_for: None,
             crm_notes_draft: String::new(),
             crm_new_tag_draft: String::new(),
+            show_settings_window: false,
+            auth_backend_draft,
+            auth_session_id_draft: String::new(),
+            auth_target_idc_draft: String::new(),
+            auth_vault_passphrase_draft: String::new(),
+            chat_reply_draft: String::new(),
+            mod_word_draft: String::new(),
+            mod_regex_draft: String::new(),
+            mod_cmd_trigger_draft: String::new(),
+            mod_cmd_response_draft: String::new(),
+            mod_whitelist_id_draft: String::new(),
         }
     }
 
@@ -272,8 +316,290 @@ impl TtlApp {
                     );
                     self.trigger_crm_refresh(ctx);
                 }
+                UiAction::RefreshModAudit => {
+                    spawn_mod_audit_refresh(&self.rt, &self.core, Arc::clone(&self.shared), ctx.clone());
+                }
+                UiAction::UndoModerationAction(audit_id) => {
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::UndoModerationAction { audit_id });
+                    spawn_mod_audit_refresh(&self.rt, &self.core, Arc::clone(&self.shared), ctx.clone());
+                }
+                UiAction::ResetCircuitBreaker => {
+                    let _ = self.core.try_send_command(CoreCommand::ResetCircuitBreaker);
+                }
+                UiAction::ApplyAutoModConfig(cfg) => {
+                    self.config.automod = (*cfg).clone();
+                    self.persist_config_if_writable();
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::UpdateAutoModConfig { config: cfg });
+                    self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
+                }
+                UiAction::ApplyCustomCommands(cmds) => {
+                    self.config.custom_commands = cmds.clone();
+                    self.persist_config_if_writable();
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::UpdateCustomCommands { commands: cmds });
+                    self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
+                }
+                UiAction::SetLocalModWhitelist {
+                    user_id,
+                    whitelisted,
+                } => {
+                    let _ = self.core.try_send_command(CoreCommand::SetLocalModWhitelist {
+                        user_id: user_id.clone(),
+                        whitelisted,
+                    });
+                    spawn_viewer_profile_load(
+                        &self.rt,
+                        &self.core,
+                        Arc::clone(&self.shared),
+                        ctx.clone(),
+                        user_id,
+                    );
+                    self.trigger_crm_refresh(ctx);
+                    spawn_mod_audit_refresh(&self.rt, &self.core, Arc::clone(&self.shared), ctx.clone());
+                }
+                UiAction::ManualModAction {
+                    target_user_id,
+                    action,
+                    duration_sec,
+                    reason,
+                } => {
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::ManualModerationAction {
+                            target_user_id,
+                            action,
+                            duration_sec,
+                            reason,
+                        });
+                    spawn_mod_audit_refresh(&self.rt, &self.core, Arc::clone(&self.shared), ctx.clone());
+                }
+                UiAction::SendChatMessage(text) => {
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::SendChatMessage { text });
+                }
             }
         }
+    }
+
+    fn zeroize_auth_drafts(&mut self) {
+        self.auth_session_id_draft.zeroize();
+        self.auth_target_idc_draft.zeroize();
+        self.auth_vault_passphrase_draft.zeroize();
+    }
+
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_window {
+            return;
+        }
+        let status = self.core.status_snapshot();
+        let mut open = self.show_settings_window;
+        let title = self.i18n.t("settings.title").to_owned();
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                // Signer URL
+                ui.label(
+                    RichText::new(self.i18n.t("toolbar.signer_url"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.signer_url_input)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                if ui.button(self.i18n.t("toolbar.save_settings")).clicked() {
+                    self.config.signer_url = self.signer_url_input.trim().to_owned();
+                    self.persist_config_if_writable();
+                    let _ = self.core.try_send_command(CoreCommand::UpdateSignerUrl {
+                        signer_url: self.config.signer_url.clone(),
+                    });
+                    self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Authenticated Actions Section (R.01 / R.02)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(self.i18n.t("settings.auth.section"))
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    let (mode_key, mode_color) = if status.auth_mode.is_authenticated() {
+                        ("toolbar.auth.authenticated", theme::ACCENT_SUCCESS)
+                    } else {
+                        ("toolbar.auth.read_only", theme::TEXT_MUTED)
+                    };
+                    ui.label(
+                        RichText::new(format!("[{}]", self.i18n.t(mode_key)))
+                            .monospace()
+                            .small()
+                            .strong()
+                            .color(mode_color),
+                    );
+                });
+                ui.label(
+                    RichText::new(self.i18n.t("settings.auth.security_note"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                // Backend Selector
+                ui.label(
+                    RichText::new(self.i18n.t("settings.auth.backend"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.auth_backend_draft,
+                        AuthBackend::OsKeyring,
+                        self.i18n.t("settings.auth.backend_keyring"),
+                    );
+                    ui.radio_value(
+                        &mut self.auth_backend_draft,
+                        AuthBackend::EncryptedVault,
+                        self.i18n.t("settings.auth.backend_vault"),
+                    );
+                });
+                ui.add_space(6.0);
+
+                // Masked Credential Inputs
+                ui.label(
+                    RichText::new(self.i18n.t("settings.auth.session_id"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.auth_session_id_draft)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+
+                ui.label(
+                    RichText::new(self.i18n.t("settings.auth.target_idc"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.auth_target_idc_draft)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+
+                if self.auth_backend_draft == AuthBackend::EncryptedVault {
+                    ui.label(
+                        RichText::new(self.i18n.t("settings.auth.passphrase"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.auth_vault_passphrase_draft)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(
+                            RichText::new(self.i18n.t("settings.auth.save_enable"))
+                                .strong()
+                                .color(theme::ACCENT_SUCCESS),
+                        )
+                        .clicked()
+                    {
+                        let creds = TikTokCredentials::new(
+                            self.auth_session_id_draft.clone(),
+                            self.auth_target_idc_draft.clone(),
+                        );
+                        let save_res = match self.auth_backend_draft {
+                            AuthBackend::OsKeyring => OsKeyringStore::default().save(&creds),
+                            AuthBackend::EncryptedVault => {
+                                let vault = EncryptedVault::new(self.core.paths().vault_file());
+                                vault.save(&creds, &self.auth_vault_passphrase_draft)
+                            }
+                        };
+                        match save_res {
+                            Ok(()) => {
+                                self.config.auth_enabled = true;
+                                self.config.auth_backend = self.auth_backend_draft;
+                                self.persist_config_if_writable();
+                                let _ = self
+                                    .core
+                                    .try_activate_authenticated_session(self.auth_backend_draft, creds);
+                                self.zeroize_auth_drafts();
+                                self.status_toast =
+                                    Some(self.i18n.t("toolbar.auth.authenticated").to_owned());
+                            }
+                            Err(err) => {
+                                self.status_toast = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    let vault = EncryptedVault::new(self.core.paths().vault_file());
+                    if self.auth_backend_draft == AuthBackend::EncryptedVault && vault.exists()
+                        && ui.button(self.i18n.t("settings.auth.unlock_vault")).clicked()
+                    {
+                        match vault.load(&self.auth_vault_passphrase_draft) {
+                            Ok(creds) => {
+                                self.config.auth_enabled = true;
+                                self.config.auth_backend = AuthBackend::EncryptedVault;
+                                self.persist_config_if_writable();
+                                let _ = self.core.try_activate_authenticated_session(
+                                    AuthBackend::EncryptedVault,
+                                    creds,
+                                );
+                                self.zeroize_auth_drafts();
+                                self.status_toast =
+                                    Some(self.i18n.t("toolbar.auth.authenticated").to_owned());
+                            }
+                            Err(err) => {
+                                self.status_toast = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    if status.auth_mode.is_authenticated()
+                        && ui
+                            .button(
+                                RichText::new(self.i18n.t("settings.auth.disable"))
+                                    .color(theme::ACCENT_WARN),
+                            )
+                            .clicked()
+                    {
+                        self.config.auth_enabled = false;
+                        self.persist_config_if_writable();
+                        let _ = self
+                            .core
+                            .try_send_command(CoreCommand::DisableAuthenticatedSession);
+                        self.zeroize_auth_drafts();
+                        self.status_toast =
+                            Some(self.i18n.t("toolbar.auth.read_only").to_owned());
+                    }
+                });
+            });
+
+        if !open {
+            self.zeroize_auth_drafts();
+        }
+        self.show_settings_window = open;
     }
 
     fn render_top_toolbar(&mut self, ctx: &egui::Context) {
@@ -359,6 +685,31 @@ impl TtlApp {
                             .color(badge_color),
                     );
 
+                    // Auth Mode Indicator (READ-ONLY vs AUTHENTICATED)
+                    let (auth_key, auth_color) = if status.auth_mode.is_authenticated() {
+                        ("toolbar.auth.authenticated", theme::ACCENT_SUCCESS)
+                    } else {
+                        ("toolbar.auth.read_only", theme::TEXT_MUTED)
+                    };
+                    ui.label(
+                        RichText::new(format!("[{}]", self.i18n.t(auth_key)))
+                            .monospace()
+                            .small()
+                            .strong()
+                            .color(auth_color),
+                    );
+
+                    // Circuit Breaker Alert Pill when Open
+                    if status.circuit_breaker_state.is_open() {
+                        ui.label(
+                            RichText::new(format!("[{}]", self.i18n.t("toolbar.breaker.open")))
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(theme::ACCENT_ALERT),
+                        );
+                    }
+
                     // StorageMode pill (only highlight if degraded, subtle when healthy)
                     if storage_mode == StorageMode::ReadOnlyDegraded {
                         ui.label(
@@ -406,31 +757,11 @@ impl TtlApp {
                         }
                     });
 
-                    // Settings Popover (Signer URL)
+                    // Settings Window Toggle (Signer URL + Authenticated Actions)
                     let settings_label = self.i18n.t("toolbar.settings").to_owned();
-                    ui.menu_button(settings_label, |ui| {
-                        ui.set_min_width(340.0);
-                        ui.label(
-                            RichText::new(self.i18n.t("toolbar.signer_url"))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.signer_url_input)
-                                .desired_width(330.0),
-                        );
-                        ui.add_space(4.0);
-                        if ui.button(self.i18n.t("toolbar.save_settings")).clicked() {
-                            self.config.signer_url = self.signer_url_input.trim().to_owned();
-                            self.persist_config_if_writable();
-                            let _ = self.core.try_send_command(CoreCommand::UpdateSignerUrl {
-                                signer_url: self.config.signer_url.clone(),
-                            });
-                            self.status_toast =
-                                Some(self.i18n.t("toolbar.settings_saved").to_owned());
-                            ui.close_menu();
-                        }
-                    });
+                    if ui.button(settings_label).clicked() {
+                        self.show_settings_window = !self.show_settings_window;
+                    }
 
                     if let Some(toast) = &self.status_toast {
                         ui.label(RichText::new(toast).small().color(theme::ACCENT_INFO));
@@ -480,6 +811,7 @@ impl eframe::App for TtlApp {
         }
 
         self.render_top_toolbar(ctx);
+        self.render_settings_window(ctx);
 
         let mut dock_style = Style::from_egui(ctx.style().as_ref());
         dock_style.tab_bar.bg_fill = theme::PANEL_BG;
@@ -493,6 +825,7 @@ impl eframe::App for TtlApp {
             shared: &self.shared,
             i18n: &self.i18n,
             registry: &self.registry,
+            config: &mut self.config,
             feed_filter: &mut self.feed_filter,
             room_handle_input: &mut self.room_handle_input,
             replay_speed: &mut self.replay_speed,
@@ -504,6 +837,12 @@ impl eframe::App for TtlApp {
             crm_selected_user_id: &mut self.crm_selected_user_id,
             crm_notes_draft: &mut self.crm_notes_draft,
             crm_new_tag_draft: &mut self.crm_new_tag_draft,
+            chat_reply_draft: &mut self.chat_reply_draft,
+            mod_word_draft: &mut self.mod_word_draft,
+            mod_regex_draft: &mut self.mod_regex_draft,
+            mod_cmd_trigger_draft: &mut self.mod_cmd_trigger_draft,
+            mod_cmd_response_draft: &mut self.mod_cmd_response_draft,
+            mod_whitelist_id_draft: &mut self.mod_whitelist_id_draft,
             actions: &mut pending_actions,
         };
 
@@ -517,6 +856,7 @@ impl eframe::App for TtlApp {
     }
 
     fn on_exit(&mut self) {
+        self.zeroize_auth_drafts();
         if self.core.diagnostics().mode == StorageMode::ReadWrite {
             let path = self.core.paths().layout_file(&self.config.active_layout);
             let _ = save_layout(&path, &self.dock_state);
@@ -530,6 +870,7 @@ struct TtlTabViewer<'a> {
     shared: &'a Arc<Mutex<UiSharedState>>,
     i18n: &'a I18n,
     registry: &'a PanelRegistry,
+    config: &'a mut AppConfig,
     feed_filter: &'a mut FeedFilter,
     room_handle_input: &'a mut String,
     replay_speed: &'a mut f32,
@@ -541,6 +882,12 @@ struct TtlTabViewer<'a> {
     crm_selected_user_id: &'a mut Option<ViewerId>,
     crm_notes_draft: &'a mut String,
     crm_new_tag_draft: &'a mut String,
+    chat_reply_draft: &'a mut String,
+    mod_word_draft: &'a mut String,
+    mod_regex_draft: &'a mut String,
+    mod_cmd_trigger_draft: &'a mut String,
+    mod_cmd_response_draft: &'a mut String,
+    mod_whitelist_id_draft: &'a mut String,
     actions: &'a mut Vec<UiAction>,
 }
 
@@ -560,6 +907,7 @@ impl TabViewer for TtlTabViewer<'_> {
             PanelId::CORE_CHAT_FEED => self.render_chat_feed(ui),
             PanelId::CORE_GIFTS_GOALS => self.render_gifts_goals(ui),
             PanelId::CORE_VIEWER_CRM => self.render_viewer_crm(ui),
+            PanelId::CORE_MOD_AUDIT => self.render_mod_audit(ui),
             PanelId::CORE_SESSION_REPLAY => self.render_session_replay(ui),
             PanelId::CORE_SYSTEM_HEALTH => self.render_system_health(ui),
             _ => {
@@ -646,27 +994,67 @@ impl TtlTabViewer<'_> {
 
         ui.separator();
 
+        // Outbound Chat Reply Box (disabled with tooltip in Read-Only or Open Circuit Breaker)
+        let status = self.core.status_snapshot();
+        let can_send_chat =
+            status.auth_mode.is_authenticated() && !status.circuit_breaker_state.is_open();
+        let disabled_tooltip = if !status.auth_mode.is_authenticated() {
+            Some(self.i18n.t("chat.send_disabled_readonly").to_owned())
+        } else if status.circuit_breaker_state.is_open() {
+            Some(self.i18n.t("chat.send_disabled_breaker").to_owned())
+        } else {
+            None
+        };
+
+        let feed_height = (ui.available_height() - 38.0).max(80.0);
         if events.is_empty() {
-            ui.add_space(16.0);
-            ui.label(RichText::new(self.i18n.t("chat.empty")).color(theme::TEXT_MUTED));
-            return;
+            ui.allocate_ui(egui::vec2(ui.available_width(), feed_height), |ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new(self.i18n.t("chat.empty")).color(theme::TEXT_MUTED));
+            });
+        } else {
+            let crm_hint = self.i18n.t("chat.open_crm_hint").to_owned();
+            ScrollArea::vertical()
+                .id_salt("chat_feed_scroll")
+                .max_height(feed_height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for envelope in &events {
+                        if !matches_filter(*self.feed_filter, &envelope.payload) {
+                            continue;
+                        }
+                        if let Some(clicked_uid) = render_event_row(ui, envelope, &crm_hint) {
+                            self.actions.push(UiAction::InspectViewer(clicked_uid));
+                        }
+                    }
+                });
         }
 
-        let crm_hint = self.i18n.t("chat.open_crm_hint").to_owned();
-        ScrollArea::vertical()
-            .id_salt("chat_feed_scroll")
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for envelope in &events {
-                    if !matches_filter(*self.feed_filter, &envelope.payload) {
-                        continue;
-                    }
-                    if let Some(clicked_uid) = render_event_row(ui, envelope, &crm_hint) {
-                        self.actions.push(UiAction::InspectViewer(clicked_uid));
-                    }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let placeholder = self.i18n.t("chat.reply_placeholder").to_owned();
+            let send_label = self.i18n.t("chat.send").to_owned();
+            ui.add_enabled_ui(can_send_chat, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(self.chat_reply_draft)
+                        .desired_width((ui.available_width() - 68.0).max(120.0))
+                        .hint_text(placeholder),
+                );
+                let enter_send =
+                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let btn = ui.button(send_label);
+                if (btn.clicked() || enter_send) && !self.chat_reply_draft.trim().is_empty() {
+                    let msg = self.chat_reply_draft.trim().to_owned();
+                    self.actions.push(UiAction::SendChatMessage(msg));
+                    self.chat_reply_draft.clear();
+                }
+                if let Some(tip) = &disabled_tooltip {
+                    edit.on_disabled_hover_text(tip);
+                    btn.on_disabled_hover_text(tip);
                 }
             });
+        });
     }
 
     fn render_gifts_goals(&mut self, ui: &mut Ui) {
@@ -1233,6 +1621,71 @@ impl TtlTabViewer<'_> {
                     ui.separator();
                     ui.add_space(4.0);
 
+                    // Quick Moderation Controls (SRS 5.2: destructive Ban visually separated)
+                    ui.label(
+                        RichText::new(self.i18n.t("crm.section.moderation"))
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    let mut whitelisted = s.is_local_mod_whitelisted;
+                    if ui
+                        .checkbox(&mut whitelisted, self.i18n.t("crm.mod.whitelist"))
+                        .changed()
+                    {
+                        self.actions.push(UiAction::SetLocalModWhitelist {
+                            user_id: s.user_id.clone(),
+                            whitelisted,
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(self.i18n.t("crm.mod.mute_5m")).clicked() {
+                            self.actions.push(UiAction::ManualModAction {
+                                target_user_id: s.user_id.clone(),
+                                action: ModerationActionKind::Mute,
+                                duration_sec: Some(300),
+                                reason: "CRM quick mute (5m)".to_owned(),
+                            });
+                        }
+                        if ui.button(self.i18n.t("crm.mod.mute_15m")).clicked() {
+                            self.actions.push(UiAction::ManualModAction {
+                                target_user_id: s.user_id.clone(),
+                                action: ModerationActionKind::Mute,
+                                duration_sec: Some(900),
+                                reason: "CRM quick mute (15m)".to_owned(),
+                            });
+                        }
+                        if ui.button(self.i18n.t("crm.mod.unmute")).clicked() {
+                            self.actions.push(UiAction::ManualModAction {
+                                target_user_id: s.user_id.clone(),
+                                action: ModerationActionKind::Unmute,
+                                duration_sec: None,
+                                reason: "CRM quick unmute".to_owned(),
+                            });
+                        }
+                        ui.separator();
+                        if ui
+                            .button(
+                                RichText::new(self.i18n.t("crm.mod.ban"))
+                                    .strong()
+                                    .color(theme::ACCENT_ALERT),
+                            )
+                            .clicked()
+                        {
+                            self.actions.push(UiAction::ManualModAction {
+                                target_user_id: s.user_id.clone(),
+                                action: ModerationActionKind::Ban,
+                                duration_sec: None,
+                                reason: "CRM quick ban".to_owned(),
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     // Auto & Manual Tags
                     ui.label(
                         RichText::new(self.i18n.t("crm.section.tags"))
@@ -1340,6 +1793,407 @@ impl TtlTabViewer<'_> {
                     }
                 });
         });
+    }
+
+    fn render_mod_audit(&mut self, ui: &mut Ui) {
+        let status = self.core.status_snapshot();
+        let (audits, whitelisted_mods) = match self.shared.lock() {
+            Ok(guard) => (
+                guard.mod_audit_entries.clone(),
+                guard.whitelisted_mods.clone(),
+            ),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+
+        ScrollArea::vertical()
+            .id_salt("mod_audit_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 1. AutoMod Mode & Circuit Breaker Controls
+                ui.label(
+                    RichText::new(self.i18n.t("mod.section.controls"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut mode = self.config.automod.mode;
+                    let prev_mode = mode;
+                    ui.selectable_value(
+                        &mut mode,
+                        AutoModMode::DryRun,
+                        self.i18n.t("mod.mode.dry_run"),
+                    );
+                    ui.selectable_value(
+                        &mut mode,
+                        AutoModMode::Enforce,
+                        RichText::new(self.i18n.t("mod.mode.enforce")).color(theme::ACCENT_WARN),
+                    );
+                    if mode != prev_mode {
+                        let mut updated = self.config.automod.clone();
+                        updated.mode = mode;
+                        self.actions
+                            .push(UiAction::ApplyAutoModConfig(Box::new(updated)));
+                    }
+
+                    ui.separator();
+
+                    let (cb_key, cb_color, cb_detail) = match &status.circuit_breaker_state {
+                        CircuitBreakerState::Closed => {
+                            ("mod.breaker.closed", theme::ACCENT_SUCCESS, None)
+                        }
+                        CircuitBreakerState::Open { reason, .. } => (
+                            "mod.breaker.open",
+                            theme::ACCENT_ALERT,
+                            Some(reason.as_str()),
+                        ),
+                        CircuitBreakerState::HalfOpen => {
+                            ("mod.breaker.half_open", theme::ACCENT_WARN, None)
+                        }
+                    };
+                    ui.label(
+                        RichText::new(format!("{}:", self.i18n.t("mod.breaker.label")))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    let cb_lbl = ui.label(
+                        RichText::new(format!("[{}]", self.i18n.t(cb_key)))
+                            .monospace()
+                            .strong()
+                            .small()
+                            .color(cb_color),
+                    );
+                    if let Some(detail) = cb_detail {
+                        cb_lbl.on_hover_text(detail);
+                    }
+
+                    if status.circuit_breaker_state != CircuitBreakerState::Closed
+                        && ui
+                            .button(
+                                RichText::new(self.i18n.t("mod.breaker.reset"))
+                                    .color(theme::ACCENT_INFO),
+                            )
+                            .clicked()
+                    {
+                        self.actions.push(UiAction::ResetCircuitBreaker);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(self.i18n.t("mod.refresh")).clicked() {
+                            self.actions.push(UiAction::RefreshModAudit);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 2. Live Moderation Audit Log
+                ui.label(
+                    RichText::new(self.i18n.t("mod.section.audit"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                if audits.is_empty() {
+                    ui.label(
+                        RichText::new(self.i18n.t("mod.audit.empty"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    for entry in audits.iter().take(40) {
+                        let status_color = match entry.status {
+                            ModerationStatus::Applied => theme::ACCENT_SUCCESS,
+                            ModerationStatus::DryRun => theme::ACCENT_INFO,
+                            ModerationStatus::Undone => theme::TEXT_MUTED,
+                            ModerationStatus::Failed => theme::ACCENT_ALERT,
+                        };
+                        let status_str = match entry.status {
+                            ModerationStatus::Applied => "applied",
+                            ModerationStatus::DryRun => "dry_run",
+                            ModerationStatus::Undone => "undone",
+                            ModerationStatus::Failed => "failed",
+                        };
+                        let action_str = match entry.action {
+                            ModerationActionKind::Mute => "MUTE",
+                            ModerationActionKind::Unmute => "UNMUTE",
+                            ModerationActionKind::Ban => "BAN",
+                            ModerationActionKind::Clear => "CLEAR",
+                            ModerationActionKind::Flag => "FLAG",
+                            ModerationActionKind::DryRun => "DRY_RUN",
+                        };
+                        let dur_text = entry
+                            .duration_sec
+                            .map(|s| format!(" {}s", s))
+                            .unwrap_or_default();
+
+                        egui::Frame::group(ui.style())
+                            .fill(theme::PANEL_BG)
+                            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            entry.timestamp_utc.format("%H:%M:%S").to_string(),
+                                        )
+                                        .monospace()
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("[{status_str}]"))
+                                            .monospace()
+                                            .small()
+                                            .strong()
+                                            .color(status_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{action_str}{dur_text}"))
+                                            .monospace()
+                                            .small()
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} -> {}",
+                                            entry.actor_user_id, entry.target_user_id
+                                        ))
+                                        .monospace()
+                                        .small()
+                                        .color(theme::ACCENT_INFO),
+                                    );
+                                    if entry.status == ModerationStatus::Applied
+                                        && ui
+                                            .small_button(self.i18n.t("mod.audit.undo"))
+                                            .clicked()
+                                    {
+                                        self.actions
+                                            .push(UiAction::UndoModerationAction(entry.audit_id));
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(&entry.reason)
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 3. Quick Editors: Word & Regex Blacklists
+                egui::CollapsingHeader::new(
+                    RichText::new(self.i18n.t("mod.section.filters"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut cfg = self.config.automod.clone();
+                    let mut changed = false;
+
+                    if ui
+                        .checkbox(&mut cfg.block_links, self.i18n.t("mod.filter.block_links"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+
+                    // Word blacklist
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(self.mod_word_draft)
+                                .desired_width(180.0)
+                                .hint_text(self.i18n.t("mod.filter.word_placeholder")),
+                        );
+                        if ui.button(self.i18n.t("mod.filter.add")).clicked() {
+                            let w = self.mod_word_draft.trim().to_owned();
+                            if !w.is_empty() && !cfg.word_blacklist.contains(&w) {
+                                cfg.word_blacklist.push(w);
+                                self.mod_word_draft.clear();
+                                changed = true;
+                            }
+                        }
+                    });
+                    let mut remove_word_idx = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, w) in cfg.word_blacklist.iter().enumerate() {
+                            ui.label(RichText::new(w).monospace().small().color(theme::ACCENT_WARN));
+                            if ui.small_button("x").clicked() {
+                                remove_word_idx = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(idx) = remove_word_idx {
+                        cfg.word_blacklist.remove(idx);
+                        changed = true;
+                    }
+
+                    // Regex blacklist
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(self.mod_regex_draft)
+                                .desired_width(180.0)
+                                .hint_text(self.i18n.t("mod.filter.regex_placeholder")),
+                        );
+                        if ui.button(self.i18n.t("mod.filter.add")).clicked() {
+                            let r = self.mod_regex_draft.trim().to_owned();
+                            if !r.is_empty() && !cfg.regex_blacklist.contains(&r) {
+                                cfg.regex_blacklist.push(r);
+                                self.mod_regex_draft.clear();
+                                changed = true;
+                            }
+                        }
+                    });
+                    let mut remove_re_idx = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, r) in cfg.regex_blacklist.iter().enumerate() {
+                            ui.label(
+                                RichText::new(format!("/{r}/"))
+                                    .monospace()
+                                    .small()
+                                    .color(theme::ACCENT_SYNTHETIC),
+                            );
+                            if ui.small_button("x").clicked() {
+                                remove_re_idx = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(idx) = remove_re_idx {
+                        cfg.regex_blacklist.remove(idx);
+                        changed = true;
+                    }
+
+                    if changed || ui.button(self.i18n.t("mod.filter.apply")).clicked() {
+                        self.actions
+                            .push(UiAction::ApplyAutoModConfig(Box::new(cfg)));
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 4. Quick Editor: Custom Commands
+                egui::CollapsingHeader::new(
+                    RichText::new(self.i18n.t("mod.section.commands"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut cmds = self.config.custom_commands.clone();
+                    let mut changed = false;
+
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(self.mod_cmd_trigger_draft)
+                                .desired_width(90.0)
+                                .hint_text(self.i18n.t("mod.cmd.trigger_placeholder")),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(self.mod_cmd_response_draft)
+                                .desired_width(170.0)
+                                .hint_text(self.i18n.t("mod.cmd.response_placeholder")),
+                        );
+                        if ui.button(self.i18n.t("mod.cmd.add")).clicked() {
+                            let trig = self.mod_cmd_trigger_draft.trim().to_owned();
+                            let resp = self.mod_cmd_response_draft.trim().to_owned();
+                            if !trig.is_empty() && !resp.is_empty() {
+                                cmds.push(CustomCommandConfig {
+                                    trigger: trig,
+                                    response: resp,
+                                    ..CustomCommandConfig::default()
+                                });
+                                self.mod_cmd_trigger_draft.clear();
+                                self.mod_cmd_response_draft.clear();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    let mut remove_cmd_idx = None;
+                    for (idx, cmd) in cmds.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&cmd.trigger)
+                                    .monospace()
+                                    .strong()
+                                    .small()
+                                    .color(theme::ACCENT_INFO),
+                            );
+                            ui.label(RichText::new(&cmd.response).small().color(theme::TEXT_MUTED));
+                            if ui.small_button("x").clicked() {
+                                remove_cmd_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = remove_cmd_idx {
+                        cmds.remove(idx);
+                        changed = true;
+                    }
+                    if changed {
+                        self.actions.push(UiAction::ApplyCustomCommands(cmds));
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 5. Quick Editor: Local Mod Whitelist (immutable user_id)
+                egui::CollapsingHeader::new(
+                    RichText::new(self.i18n.t("mod.section.whitelist"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(self.mod_whitelist_id_draft)
+                                .desired_width(160.0)
+                                .hint_text(self.i18n.t("mod.whitelist.placeholder")),
+                        );
+                        if ui.button(self.i18n.t("mod.whitelist.add")).clicked() {
+                            let raw_id = self.mod_whitelist_id_draft.trim().to_owned();
+                            if !raw_id.is_empty() {
+                                self.actions.push(UiAction::SetLocalModWhitelist {
+                                    user_id: ViewerId::new(raw_id),
+                                    whitelisted: true,
+                                });
+                                self.mod_whitelist_id_draft.clear();
+                            }
+                        }
+                    });
+                    if whitelisted_mods.is_empty() {
+                        ui.label(
+                            RichText::new(self.i18n.t("mod.whitelist.empty"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        for m in &whitelisted_mods {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} (@{})", m.user_id, m.username))
+                                        .monospace()
+                                        .small()
+                                        .color(theme::ACCENT_SUCCESS),
+                                );
+                                if ui.small_button("x").clicked() {
+                                    self.actions.push(UiAction::SetLocalModWhitelist {
+                                        user_id: m.user_id.clone(),
+                                        whitelisted: false,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                });
+            });
     }
 
     fn render_session_replay(&mut self, ui: &mut Ui) {

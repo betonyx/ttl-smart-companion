@@ -16,6 +16,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+ttl-automod.workspace = true
 ttl-protocol.workspace = true
 ttl-storage.workspace = true
 ttl-tiktok.workspace = true

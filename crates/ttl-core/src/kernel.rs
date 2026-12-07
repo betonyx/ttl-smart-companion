@@ -1,27 +1,38 @@
 //! Headless microkernel orchestrator with cooperative shutdown via
-//! `CancellationToken` + `JoinSet`.
+//! `CancellationToken` + `JoinSet`, Stages 1–5 event pipeline, and gated
+//! authenticated outbound actions (`R.01`, `R.02`, `R.08`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use chrono::Utc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use ttl_automod::AutoModEngine;
 use ttl_protocol::{
-    ConnectionState, CoreCommand, CoreEvent, CrmAutoTagConfig, EventEnvelope, EventSource,
-    HealthSeverity, HealthSubsystem, StorageMode, SystemHealthEvent, TagSource, ViewerId,
-    ViewerProfile, ViewerQuery, ViewerSummary,
+    AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, CircuitBreakerState, ConnectionState,
+    CoreCommand, CoreEvent, CrmAutoTagConfig, CustomCommandConfig, EventEnvelope, EventSource,
+    HealthSeverity, HealthSubsystem, ModerationActionEvent, ModerationActionKind,
+    ModerationActorType, ModerationAuditEntry, ModerationStatus, OutboundAction, StorageMode,
+    SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
 };
 use ttl_storage::{
     AppConfig, DataPaths, OsBindings, StorageDiagnostics, StorageHandle, StorageOpenOptions,
-    load_or_default_toml, write_toml_atomic,
+    TikTokCredentials, load_or_default_toml, write_toml_atomic,
 };
-use ttl_tiktok::{HttpSignatureProvider, IngestConfig, IngestSession, SignatureProvider};
+use ttl_tiktok::{
+    ActionDispatcher, AuthSessionCookies, HttpActionTransport, HttpSignatureProvider, IngestConfig,
+    IngestSession, SignatureProvider,
+};
 
 use crate::bus::EventBus;
 use crate::error::{CoreError, CoreResult};
-use crate::pipeline::enrich_event_with_crm;
+use crate::pipeline::{
+    ModerationRecordInput, PipelineModContext, enrich_event_with_crm, execute_outbound_or_block,
+    record_and_emit_moderation, run_automod_pipeline,
+};
 use crate::recorder::SessionRecorder;
 use crate::replayer::SessionReplayer;
 use crate::synthetic::SyntheticEmitter;
@@ -29,15 +40,18 @@ use crate::synthetic::SyntheticEmitter;
 /// Bounded inbound command channel capacity (SRS 4.2).
 pub const COMMAND_CHANNEL_CAPACITY: usize = 256;
 const INGEST_EVENT_CHANNEL_CAPACITY: usize = 512;
+const AUTH_CHANNEL_CAPACITY: usize = 8;
 
-/// Live snapshot of microkernel ingestion, recording, and replay status for
-/// non-blocking UI polling.
+/// Live snapshot of microkernel ingestion, recording, replay, auth, and AutoMod
+/// status for non-blocking UI polling.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoreStatusSnapshot {
     /// Active TikTok Live connection lifecycle state.
     pub connection_state: ConnectionState,
     /// Room handle of the active or most recent TikTok Live session.
     pub active_room_handle: Option<String>,
+    /// Platform room ID of the connected session when available.
+    pub active_room_id: Option<String>,
     /// Currently configured HTTP signer endpoint URL.
     pub signer_url: String,
     /// Active `.jsonl` recording path if recording is currently running.
@@ -46,6 +60,25 @@ pub struct CoreStatusSnapshot {
     pub recorded_events: u64,
     /// Active `.jsonl` replay file path if replay is currently running.
     pub replaying_path: Option<PathBuf>,
+    /// Active TikTok session capability mode (`ReadOnly` default vs `Authenticated`).
+    pub auth_mode: AuthSessionMode,
+    /// Active local AutoMod enforcement mode (`DryRun` vs `Enforce`).
+    pub automod_mode: AutoModMode,
+    /// Current state of the outbound Circuit Breaker (`Closed` / `Open` / `HalfOpen`).
+    pub circuit_breaker_state: CircuitBreakerState,
+}
+
+/// Private channel message for activating authenticated mode without exposing
+/// sensitive cookies in [`CoreCommand`] serialization or logs.
+enum AuthActivationRequest {
+    WithCredentials {
+        backend: AuthBackend,
+        creds: TikTokCredentials,
+    },
+    WithCustomDispatcher {
+        backend: AuthBackend,
+        dispatcher: Arc<ActionDispatcher>,
+    },
 }
 
 /// Cheaply cloneable handle used by `ttl-app` or CLI tools to interact with `ttl-core`.
@@ -53,6 +86,7 @@ pub struct CoreStatusSnapshot {
 pub struct CoreHandle {
     bus: EventBus,
     command_tx: mpsc::Sender<CoreCommand>,
+    auth_tx: mpsc::Sender<AuthActivationRequest>,
     storage: StorageHandle,
     diagnostics: StorageDiagnostics,
     startup_alerts: Arc<Vec<SystemHealthEvent>>,
@@ -83,6 +117,34 @@ impl CoreHandle {
             .map_err(|_| CoreError::CommandChannelClosed)
     }
 
+    /// Explicitly activates Authenticated Mode using `ZeroizeOnDrop` credentials
+    /// loaded from the OS Keyring or Encrypted Vault (`R.01`, `R.02`).
+    pub fn try_activate_authenticated_session(
+        &self,
+        backend: AuthBackend,
+        creds: TikTokCredentials,
+    ) -> CoreResult<()> {
+        self.auth_tx
+            .try_send(AuthActivationRequest::WithCredentials { backend, creds })
+            .map_err(|_| CoreError::CommandChannelClosed)
+    }
+
+    /// Activates Authenticated Mode with an explicit [`ActionDispatcher`]
+    /// (useful for deterministic offline integration tests with `MockActionTransport`).
+    pub async fn activate_authenticated_with_dispatcher(
+        &self,
+        backend: AuthBackend,
+        dispatcher: Arc<ActionDispatcher>,
+    ) -> CoreResult<()> {
+        self.auth_tx
+            .send(AuthActivationRequest::WithCustomDispatcher {
+                backend,
+                dispatcher,
+            })
+            .await
+            .map_err(|_| CoreError::CommandChannelClosed)
+    }
+
     /// Returns the resolved portable `./data/` paths.
     #[must_use]
     pub fn paths(&self) -> &DataPaths {
@@ -101,7 +163,7 @@ impl CoreHandle {
         &self.startup_alerts
     }
 
-    /// Returns the current ingestion/recording/replay status snapshot without blocking.
+    /// Returns the current ingestion/recording/replay/auth status snapshot without blocking.
     #[must_use]
     pub fn status_snapshot(&self) -> CoreStatusSnapshot {
         self.status
@@ -129,6 +191,16 @@ impl CoreHandle {
         Ok(self.storage.get_viewer_profile(user_id).await?)
     }
 
+    /// Queries recent moderation audit log entries asynchronously via the SQLite actor.
+    pub async fn query_moderation_audit(&self, limit: u32) -> CoreResult<Vec<ModerationAuditEntry>> {
+        Ok(self.storage.query_moderation_audit(limit).await?)
+    }
+
+    /// Lists all locally whitelisted moderators asynchronously via the SQLite actor.
+    pub async fn list_whitelisted_mods(&self) -> CoreResult<Vec<ViewerSummary>> {
+        Ok(self.storage.list_whitelisted_mods().await?)
+    }
+
     /// Returns the underlying [`StorageHandle`].
     #[must_use]
     pub fn storage(&self) -> &StorageHandle {
@@ -151,7 +223,7 @@ pub struct CoreKernel {
 
 impl CoreKernel {
     /// Boots the headless microkernel with the default HTTP [`SignatureProvider`]
-    /// configured from `./data/config.toml`.
+    /// configured from `./data/config.toml`. Starts in `ReadOnly` mode by default (`R.01`).
     pub fn start(paths: DataPaths, storage_options: StorageOpenOptions) -> CoreResult<Self> {
         Self::start_with_signer(paths, storage_options, None, IngestConfig::default())
     }
@@ -180,9 +252,11 @@ impl CoreKernel {
 
         let bus = EventBus::new();
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (auth_tx, auth_rx) = mpsc::channel(AUTH_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
         let status = Arc::new(RwLock::new(CoreStatusSnapshot {
             signer_url: config.signer_url.clone(),
+            automod_mode: config.automod.mode,
             ..CoreStatusSnapshot::default()
         }));
         let crm_cache = Arc::new(RwLock::new(Vec::new()));
@@ -198,6 +272,7 @@ impl CoreKernel {
         let handle = CoreHandle {
             bus: bus.clone(),
             command_tx,
+            auth_tx,
             storage: storage_startup.handle.clone(),
             diagnostics: storage_startup.diagnostics,
             startup_alerts: Arc::new(storage_startup.startup_alerts),
@@ -212,6 +287,8 @@ impl CoreKernel {
             storage: storage_startup.handle,
             paths,
             auto_tags: config.crm_auto_tags.clone(),
+            automod_config: config.automod.clone(),
+            custom_commands: config.custom_commands.clone(),
             signer_url: config.signer_url.clone(),
             custom_signer,
             ingest_config,
@@ -220,7 +297,7 @@ impl CoreKernel {
             cancel,
         };
         tasks.spawn(async move {
-            run_command_router(router_ctx, command_rx).await;
+            run_command_router(router_ctx, command_rx, auth_rx).await;
         });
 
         Ok(Self {
@@ -267,6 +344,8 @@ struct RouterContext {
     storage: StorageHandle,
     paths: DataPaths,
     auto_tags: CrmAutoTagConfig,
+    automod_config: AutoModConfig,
+    custom_commands: Vec<CustomCommandConfig>,
     signer_url: String,
     custom_signer: Option<Arc<dyn SignatureProvider>>,
     ingest_config: IngestConfig,
@@ -275,18 +354,26 @@ struct RouterContext {
     cancel: CancellationToken,
 }
 
-async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiver<CoreCommand>) {
+async fn run_command_router(
+    mut ctx: RouterContext,
+    mut command_rx: mpsc::Receiver<CoreCommand>,
+    mut auth_rx: mpsc::Receiver<AuthActivationRequest>,
+) {
     let mut emitter = SyntheticEmitter::new();
+    let mut automod = AutoModEngine::new(ctx.automod_config.clone(), ctx.custom_commands.clone());
     let mut recorder: Option<SessionRecorder> = None;
     let mut active_replay_cancel: Option<CancellationToken> = None;
     let mut active_ingest_cancel: Option<CancellationToken> = None;
+    let mut active_dispatcher: Option<Arc<ActionDispatcher>> = None;
     let mut child_tasks: JoinSet<()> = JoinSet::new();
     let mut bus_rx = ctx.bus.subscribe();
 
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<CoreEvent>(INGEST_EVENT_CHANNEL_CAPACITY);
     let (state_tx, mut state_rx) = watch::channel(ConnectionState::Disconnected);
     let mut active_room_handle = "@creator".to_owned();
+    let mut active_room_id: Option<String> = None;
     let mut last_crm_query = ViewerQuery::default();
+    let session_started_at = Utc::now();
 
     // Seed initial CRM cache on startup so the UI immediately shows persisted viewers.
     if let Ok(initial_viewers) = ctx.storage.query_viewers(last_crm_query.clone()).await
@@ -302,12 +389,58 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
             }
             Ok(()) = state_rx.changed() => {
                 let latest = state_rx.borrow().clone();
+                if let ConnectionState::Connected { ref room_id, .. } = latest {
+                    active_room_id = room_id.clone();
+                } else if matches!(latest, ConnectionState::Disconnected) {
+                    active_room_id = None;
+                }
                 if let Ok(mut guard) = ctx.status.write() {
                     guard.connection_state = latest;
+                    guard.active_room_id = active_room_id.clone();
                 }
             }
+            Some(auth_req) = auth_rx.recv() => {
+                let (backend, dispatcher) = match auth_req {
+                    AuthActivationRequest::WithCredentials { backend, creds } => {
+                        let cookies = AuthSessionCookies::new(
+                            creds.session_id.clone(),
+                            creds.tt_target_idc.clone(),
+                        );
+                        let transport = Arc::new(HttpActionTransport::new(cookies));
+                        let dispatcher = Arc::new(ActionDispatcher::new(
+                            transport,
+                            Some(ingest_tx.clone()),
+                        ));
+                        (backend, dispatcher)
+                    }
+                    AuthActivationRequest::WithCustomDispatcher { backend, dispatcher } => {
+                        (backend, dispatcher)
+                    }
+                };
+                let cb_state = dispatcher.circuit_breaker_state();
+                active_dispatcher = Some(dispatcher);
+                if let Ok(mut guard) = ctx.status.write() {
+                    guard.auth_mode = AuthSessionMode::Authenticated { backend };
+                    guard.circuit_breaker_state = cb_state;
+                }
+                ctx.bus.emit(
+                    EventSource::Synthetic,
+                    CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                        subsystem: HealthSubsystem::TikTokIngest,
+                        severity: HealthSeverity::Info,
+                        code: "AUTH_MODE_ENABLED".to_owned(),
+                        message: format!(
+                            "Authenticated outbound actions enabled (backend={}).",
+                            backend.as_str()
+                        ),
+                    })),
+                );
+            }
             Some(raw_live_event) = ingest_rx.recv() => {
-                // Stage 2: CRM Enrichment before Event Bus broadcast & .jsonl recording.
+                // Keep CircuitBreaker status snapshot synced whenever health events arrive.
+                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+
+                // Stage 2: CRM Enrichment
                 let enriched = enrich_event_with_crm(
                     &ctx.storage,
                     ctx.bus.session_id(),
@@ -317,7 +450,26 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
                     raw_live_event,
                 )
                 .await;
-                ctx.bus.emit(EventSource::Live, enriched);
+
+                // Stages 3-5: AutoMod Anti-Spam, Mod Reply Commands, Custom Commands
+                let processed = {
+                    let mut mod_ctx = PipelineModContext {
+                        automod: &mut automod,
+                        storage: &ctx.storage,
+                        dispatcher: active_dispatcher.as_ref(),
+                        bus: &ctx.bus,
+                        session_id: ctx.bus.session_id(),
+                        session_started_at,
+                        room_id: active_room_id.as_deref(),
+                        source: EventSource::Live,
+                        troll_strike_threshold: ctx.auto_tags.troll_strike_threshold,
+                    };
+                    run_automod_pipeline(&mut mod_ctx, enriched).await
+                };
+                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+
+                // Stage 7: Event Bus broadcast & recording
+                ctx.bus.emit(EventSource::Live, processed);
             }
             recv_res = bus_rx.recv() => {
                 match recv_res {
@@ -365,20 +517,32 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
                             .custom_signer
                             .clone()
                             .unwrap_or_else(|| Arc::new(HttpSignatureProvider::new(ctx.signer_url.clone(), None)));
-                        let session = IngestSession::new_read_only(ctx.ingest_config.clone());
                         let ev_tx = ingest_tx.clone();
                         let st_tx = state_tx.clone();
-                        child_tasks.spawn(async move {
-                            session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
-                        });
+                        if let Some(dispatcher) = &active_dispatcher {
+                            let session = IngestSession::new_authenticated(
+                                ctx.ingest_config.clone(),
+                                Arc::clone(dispatcher),
+                            );
+                            child_tasks.spawn(async move {
+                                session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
+                            });
+                        } else {
+                            let session = IngestSession::new_read_only(ctx.ingest_config.clone());
+                            child_tasks.spawn(async move {
+                                session.run(room_handle, signer, ev_tx, st_tx, ingest_cancel).await;
+                            });
+                        }
                     }
                     CoreCommand::DisconnectTikTok => {
                         if let Some(prev) = active_ingest_cancel.take() {
                             prev.cancel();
                         }
+                        active_room_id = None;
                         let _ = state_tx.send(ConnectionState::Disconnected);
                         if let Ok(mut guard) = ctx.status.write() {
                             guard.connection_state = ConnectionState::Disconnected;
+                            guard.active_room_id = None;
                         }
                     }
                     CoreCommand::UpdateSignerUrl { signer_url } => {
@@ -434,7 +598,22 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
                                 payload,
                             )
                             .await;
-                            ctx.bus.emit(EventSource::Synthetic, enriched);
+                            let processed = {
+                                let mut mod_ctx = PipelineModContext {
+                                    automod: &mut automod,
+                                    storage: &ctx.storage,
+                                    dispatcher: active_dispatcher.as_ref(),
+                                    bus: &ctx.bus,
+                                    session_id: ctx.bus.session_id(),
+                                    session_started_at,
+                                    room_id: active_room_id.as_deref(),
+                                    source: EventSource::Synthetic,
+                                    troll_strike_threshold: ctx.auto_tags.troll_strike_threshold,
+                                };
+                                run_automod_pipeline(&mut mod_ctx, enriched).await
+                            };
+                            sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                            ctx.bus.emit(EventSource::Synthetic, processed);
                         }
                     }
                     CoreCommand::StartRecording { room_handle } => {
@@ -564,6 +743,180 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
                             guard.replaying_path = None;
                         }
                     }
+                    CoreCommand::UndoModerationAction { audit_id } => {
+                        match ctx.storage.get_moderation_audit_entry(audit_id).await {
+                            Ok(Some(entry)) => {
+                                if let Err(err) = ctx.storage.mark_moderation_undone(audit_id).await {
+                                    warn!(error = %err, %audit_id, "Failed marking moderation audit undone");
+                                    continue;
+                                }
+                                // If undoing a mute while authenticated, also send remote UnmuteUser.
+                                if entry.action == ModerationActionKind::Mute
+                                    && let Some(dispatcher) = &active_dispatcher
+                                    && let Err(err) = dispatcher
+                                        .dispatch(
+                                            active_room_id.as_deref(),
+                                            OutboundAction::UnmuteUser {
+                                                target_user_id: entry.target_user_id.clone(),
+                                            },
+                                        )
+                                        .await
+                                {
+                                    warn!(error = %err, "Remote unmute failed during UndoModerationAction");
+                                }
+                                sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                                ctx.bus.emit(
+                                    EventSource::Synthetic,
+                                    CoreEvent::ModerationAction(Box::new(ModerationActionEvent {
+                                        audit_id,
+                                        actor_user_id: "streamer:local".to_owned(),
+                                        actor_type: ModerationActorType::StreamerUi,
+                                        target_user_id: entry.target_user_id,
+                                        action: ModerationActionKind::Unmute,
+                                        duration_sec: None,
+                                        reason: format!("Undid audit {audit_id}"),
+                                        status: ModerationStatus::Undone,
+                                    })),
+                                );
+                            }
+                            Ok(None) => {
+                                warn!(%audit_id, "UndoModerationAction: audit entry not found");
+                            }
+                            Err(err) => {
+                                warn!(error = %err, %audit_id, "UndoModerationAction lookup failed");
+                            }
+                        }
+                    }
+                    CoreCommand::ResetCircuitBreaker => {
+                        if let Some(dispatcher) = &active_dispatcher {
+                            dispatcher.manual_reset_circuit_breaker().await;
+                            sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                        } else if let Ok(mut guard) = ctx.status.write() {
+                            guard.circuit_breaker_state = CircuitBreakerState::Closed;
+                        }
+                    }
+                    CoreCommand::UpdateAutoModConfig { config } => {
+                        let new_mode = config.mode;
+                        automod.update_config(*config);
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.automod_mode = new_mode;
+                        }
+                    }
+                    CoreCommand::UpdateCustomCommands { commands } => {
+                        automod.update_custom_commands(commands);
+                    }
+                    CoreCommand::SetLocalModWhitelist { user_id, whitelisted } => {
+                        if let Err(err) = ctx
+                            .storage
+                            .set_local_mod_whitelisted(user_id, whitelisted)
+                            .await
+                        {
+                            warn!(error = %err, "Failed toggling local mod whitelist");
+                        } else if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
+                            && let Ok(mut guard) = ctx.crm_cache.write()
+                        {
+                            *guard = rows;
+                        }
+                    }
+                    CoreCommand::SendChatMessage { text } => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let (status, err_detail) = execute_outbound_or_block(
+                            active_dispatcher.as_ref(),
+                            active_room_id.as_deref(),
+                            EventSource::Live,
+                            OutboundAction::SendChat {
+                                text: trimmed.to_owned(),
+                                is_mod_priority: true,
+                            },
+                        )
+                        .await;
+                        sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                        if status == ModerationStatus::Failed {
+                            ctx.bus.emit(
+                                EventSource::Synthetic,
+                                CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                    subsystem: HealthSubsystem::RateLimiter,
+                                    severity: HealthSeverity::Warn,
+                                    code: "SEND_CHAT_BLOCKED".to_owned(),
+                                    message: err_detail
+                                        .unwrap_or_else(|| "Outbound chat send failed".to_owned()),
+                                })),
+                            );
+                        }
+                    }
+                    CoreCommand::ManualModerationAction {
+                        target_user_id,
+                        action,
+                        duration_sec,
+                        reason,
+                    } => {
+                        let outbound = match action {
+                            ModerationActionKind::Mute => Some(OutboundAction::MuteUser {
+                                target_user_id: target_user_id.clone(),
+                                duration_sec: duration_sec.unwrap_or(300),
+                            }),
+                            ModerationActionKind::Unmute => Some(OutboundAction::UnmuteUser {
+                                target_user_id: target_user_id.clone(),
+                            }),
+                            ModerationActionKind::Ban => Some(OutboundAction::BanUser {
+                                target_user_id: target_user_id.clone(),
+                            }),
+                            ModerationActionKind::Clear
+                            | ModerationActionKind::Flag
+                            | ModerationActionKind::DryRun => None,
+                        };
+                        let (status, error_detail) = match outbound {
+                            Some(act) => {
+                                execute_outbound_or_block(
+                                    active_dispatcher.as_ref(),
+                                    active_room_id.as_deref(),
+                                    EventSource::Live,
+                                    act,
+                                )
+                                .await
+                            }
+                            None => (ModerationStatus::Applied, None),
+                        };
+                        sync_breaker_snapshot(&active_dispatcher, &ctx.status);
+                        record_and_emit_moderation(
+                            &ctx.storage,
+                            &ctx.bus,
+                            ctx.bus.session_id(),
+                            EventSource::Live,
+                            ctx.auto_tags.troll_strike_threshold,
+                            ModerationRecordInput {
+                                actor_user_id: "streamer:local".to_owned(),
+                                actor_type: ModerationActorType::StreamerUi,
+                                target_user_id,
+                                action,
+                                duration_sec,
+                                reason,
+                                trigger_message_id: None,
+                                status,
+                                error_detail,
+                            },
+                        )
+                        .await;
+                    }
+                    CoreCommand::DisableAuthenticatedSession => {
+                        active_dispatcher = None;
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.auth_mode = AuthSessionMode::ReadOnly;
+                            guard.circuit_breaker_state = CircuitBreakerState::Closed;
+                        }
+                        ctx.bus.emit(
+                            EventSource::Synthetic,
+                            CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                subsystem: HealthSubsystem::TikTokIngest,
+                                severity: HealthSeverity::Info,
+                                code: "AUTH_MODE_DISABLED".to_owned(),
+                                message: "Reverted to Read-Only ingestion mode.".to_owned(),
+                            })),
+                        );
+                    }
                     CoreCommand::Shutdown => {
                         ctx.cancel.cancel();
                         break;
@@ -586,10 +939,23 @@ async fn run_command_router(mut ctx: RouterContext, mut command_rx: mpsc::Receiv
     while child_tasks.join_next().await.is_some() {}
 }
 
+fn sync_breaker_snapshot(
+    dispatcher: &Option<Arc<ActionDispatcher>>,
+    status: &Arc<RwLock<CoreStatusSnapshot>>,
+) {
+    let cb_state = dispatcher
+        .as_ref()
+        .map_or(CircuitBreakerState::Closed, |d| d.circuit_breaker_state());
+    if let Ok(mut guard) = status.write() {
+        guard.circuit_breaker_state = cb_state;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use ttl_protocol::SyntheticEventKind;
+    use ttl_protocol::{SyntheticEventKind, ViewerSnapshot};
+    use ttl_tiktok::MockActionTransport;
 
     use super::*;
 
@@ -642,7 +1008,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait briefly for command router to process CRM commands.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
         let profile = handle
@@ -653,6 +1018,104 @@ mod tests {
         assert_eq!(profile.custom_notes, "Reliable community member");
         assert!(profile.summary.tags.iter().any(|t| t.tag == "Helper"));
         assert!(!handle.crm_cached_viewers().is_empty());
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_outbound_and_authenticated_undo_dispatches_unmute() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path());
+        let kernel = CoreKernel::start(paths, StorageOpenOptions::default()).unwrap();
+        let handle = kernel.handle();
+
+        // 1. Default mode is strictly ReadOnly.
+        assert_eq!(handle.status_snapshot().auth_mode, AuthSessionMode::ReadOnly);
+
+        // Manual mute in Read-Only mode is recorded as Failed (blocked at runtime boundary).
+        let target = ViewerId::new("77701");
+        handle
+            .storage()
+            .upsert_viewer(ViewerSnapshot {
+                user_id: target.clone(),
+                sec_uid: None,
+                username: "spammer".to_owned(),
+                display_name: "Spammer".to_owned(),
+                is_tiktok_mod: false,
+                is_local_mod_whitelisted: false,
+                total_coins_gifted: 0,
+                message_count: 1,
+                tags: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        handle
+            .send_command(CoreCommand::ManualModerationAction {
+                target_user_id: target.clone(),
+                action: ModerationActionKind::Mute,
+                duration_sec: Some(300),
+                reason: "Test read-only block".to_owned(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let audits = handle.query_moderation_audit(10).await.unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].status, ModerationStatus::Failed);
+
+        // 2. Activate Authenticated Mode with MockActionTransport.
+        let transport = Arc::new(MockActionTransport::always_ok());
+        let dispatcher = Arc::new(ActionDispatcher::new(transport.clone(), None));
+        handle
+            .activate_authenticated_with_dispatcher(AuthBackend::OsKeyring, dispatcher)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(handle.status_snapshot().auth_mode.is_authenticated());
+
+        // 3. Execute manual mute -> Applied + reaches transport.
+        handle
+            .send_command(CoreCommand::ManualModerationAction {
+                target_user_id: target.clone(),
+                action: ModerationActionKind::Mute,
+                duration_sec: Some(300),
+                reason: "Authenticated mute".to_owned(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let audits = handle.query_moderation_audit(10).await.unwrap();
+        assert_eq!(audits.len(), 2);
+        let applied_entry = audits
+            .iter()
+            .find(|a| a.status == ModerationStatus::Applied)
+            .expect("authenticated mute should be Applied");
+        let applied_id = applied_entry.audit_id;
+
+        // 4. Undo moderation action -> marks audit undone and dispatches UnmuteUser.
+        handle
+            .send_command(CoreCommand::UndoModerationAction {
+                audit_id: applied_id,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let updated = handle
+            .storage()
+            .get_moderation_audit_entry(applied_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, ModerationStatus::Undone);
+
+        let executed = transport.executed_actions();
+        assert_eq!(executed.len(), 2);
+        assert!(matches!(executed[0], OutboundAction::MuteUser { .. }));
+        assert!(matches!(executed[1], OutboundAction::UnmuteUser { .. }));
 
         kernel.shutdown().await;
     }

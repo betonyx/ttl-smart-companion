@@ -4,6 +4,7 @@ members = [
     "crates/ttl-protocol",
     "crates/ttl-storage",
     "crates/ttl-tiktok",
+    "crates/ttl-automod",
     "crates/ttl-core",
     "crates/ttl-app",
 ]
@@ -31,10 +32,13 @@ needless_collect = "warn"
 ttl-protocol = { path = "crates/ttl-protocol" }
 ttl-storage = { path = "crates/ttl-storage" }
 ttl-tiktok = { path = "crates/ttl-tiktok" }
+ttl-automod = { path = "crates/ttl-automod" }
 ttl-core = { path = "crates/ttl-core" }
 
 anyhow = "1.0"
+argon2 = "0.5"
 async-trait = "0.1"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
@@ -42,8 +46,10 @@ egui = "0.31"
 egui_dock = { version = "0.16", features = ["serde"] }
 flate2 = "1.0"
 futures-util = "0.3"
+keyring = { version = "3.6", features = ["windows-native", "sync-secret-service", "crypto-rust"] }
 prost = "0.13"
 rand = "0.9"
+regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -58,3 +64,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }

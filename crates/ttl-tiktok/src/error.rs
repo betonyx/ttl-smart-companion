@@ -62,3 +62,45 @@ pub enum IngestError {
     #[error("protobuf decode error: {0}")]
     Protobuf(#[from] prost::DecodeError),
 }
+
+/// Errors returned by outbound TikTok actions (`ActionDispatcher` / `ActionTransport`).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ActionError {
+    /// Outbound action attempted while session is in Read-Only mode (`R.01`).
+    #[error("outbound action rejected: session is in read-only mode")]
+    ReadOnlyMode,
+    /// Outbound circuit breaker is currently `Open` (`OUTBOUND_PAUSED`).
+    #[error("outbound actions paused by circuit breaker: {reason}")]
+    CircuitBreakerOpen {
+        /// Reason the circuit breaker tripped.
+        reason: String,
+        /// `true` when manual user reset is required before resuming.
+        manual_reset_required: bool,
+    },
+    /// TikTok returned HTTP 429 Too Many Requests.
+    #[error("TikTok rate limit exceeded (HTTP 429)")]
+    RateLimited429,
+    /// TikTok returned a captcha or verification challenge.
+    #[error("TikTok captcha or verification challenge encountered")]
+    CaptchaChallenge,
+    /// TikTok rejected session credentials (HTTP 401/403).
+    #[error("TikTok session invalidated (HTTP {0})")]
+    SessionInvalidated(u16),
+    /// TikTok returned an HTTP 5xx server error.
+    #[error("TikTok server error (HTTP {status}): {detail}")]
+    ServerError {
+        /// HTTP status code.
+        status: u16,
+        /// Short diagnostic detail.
+        detail: String,
+    },
+    /// Outbound HTTP request timed out.
+    #[error("TikTok outbound request timed out")]
+    Timeout,
+    /// Local rate-limiter queue dropped or rejected the action.
+    #[error("outbound action dropped by rate limiter: {0}")]
+    Dropped(String),
+    /// Generic transport or request construction failure.
+    #[error("outbound transport error: {0}")]
+    Transport(String),
+}

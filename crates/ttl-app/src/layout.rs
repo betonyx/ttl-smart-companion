@@ -72,7 +72,7 @@ impl WorkspacePreset {
                 let [_, right] = surface.split_right(
                     NodeIndex::root(),
                     0.46,
-                    vec![PanelId::core("gifts_goals")],
+                    vec![PanelId::core("gifts_goals"), PanelId::core("mod_audit")],
                 );
                 let [middle, far_right] =
                     surface.split_right(right, 0.56, vec![PanelId::core("session_replay")]);
@@ -86,8 +86,11 @@ impl WorkspacePreset {
                     PanelId::core("gifts_goals"),
                 ]);
                 let surface = dock.main_surface_mut();
-                let [_, right] =
-                    surface.split_right(NodeIndex::root(), 0.64, vec![PanelId::core("viewer_crm")]);
+                let [_, right] = surface.split_right(
+                    NodeIndex::root(),
+                    0.64,
+                    vec![PanelId::core("viewer_crm"), PanelId::core("mod_audit")],
+                );
                 let _ = surface.split_below(
                     right,
                     0.56,
@@ -104,7 +107,7 @@ impl WorkspacePreset {
                 let [_, right] = surface.split_right(
                     NodeIndex::root(),
                     0.56,
-                    vec![PanelId::core("gifts_goals")],
+                    vec![PanelId::core("gifts_goals"), PanelId::core("mod_audit")],
                 );
                 let _ = surface.split_below(
                     right,
@@ -154,6 +157,10 @@ impl PanelRegistry {
                 RegisteredPanel {
                     id: PanelId::core("viewer_crm"),
                     title_i18n_key: "panel.core.viewer_crm",
+                },
+                RegisteredPanel {
+                    id: PanelId::core("mod_audit"),
+                    title_i18n_key: "panel.core.mod_audit",
                 },
                 RegisteredPanel {
                     id: PanelId::core("session_replay"),

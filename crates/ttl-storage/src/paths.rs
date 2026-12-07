@@ -132,6 +132,18 @@ impl DataPaths {
         self.root.join("addons")
     }
 
+    /// Path to `./data/vault/`.
+    #[must_use]
+    pub fn vault_dir(&self) -> PathBuf {
+        self.root.join("vault")
+    }
+
+    /// Path to the optional dual-boot encrypted credential vault (`./data/vault/credentials.enc`).
+    #[must_use]
+    pub fn vault_file(&self) -> PathBuf {
+        self.vault_dir().join("credentials.enc")
+    }
+
     /// Path to the startup dirty-mount probe file `./data/.write_probe`.
     #[must_use]
     pub fn write_probe_path(&self) -> PathBuf {

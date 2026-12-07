@@ -1,10 +1,11 @@
-//! Type-state [`IngestSession<ReadOnly>`] and SRS Section 4.4 connection
-//! lifecycle state machine.
+//! Type-state [`IngestSession<ReadOnly>`] / [`IngestSession<Authenticated>`]
+//! and SRS Section 4.4 connection lifecycle state machine.
 //!
-//! In M2, only `IngestSession<ReadOnly>` exists — it holds zero session cookies
-//! and zero outbound write capabilities at the type level.
+//! `IngestSession<ReadOnly>` (default) holds zero session cookies and zero
+//! outbound write capabilities at the type level (`R.01`).
+//! `IngestSession<Authenticated>` is constructed only via explicit opt-in and
+//! attaches a gated [`ActionDispatcher`].
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,18 +18,27 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use ttl_protocol::{
-    ConnectionState, CoreEvent, HealthSeverity, HealthSubsystem, SystemHealthEvent,
+    ConnectionState, CoreEvent, HealthSeverity, HealthSubsystem, OutboundAction, SystemHealthEvent,
 };
 
+use crate::actions::ActionDispatcher;
 use crate::backoff::{
     DEFAULT_HEALTHY_RESET, DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, ExponentialBackoff,
 };
+use crate::error::ActionError;
 use crate::proto::{build_heartbeat_frame, decode_push_frame};
 use crate::signer::{SignatureProvider, SignedSessionParams, normalize_room_handle};
 
 /// Type-state marker enforcing read-only TikTok Live ingestion (zero outbound writes).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReadOnly;
+
+/// Type-state marker for an explicitly opted-in authenticated session with a
+/// gated [`ActionDispatcher`].
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    dispatcher: Arc<ActionDispatcher>,
+}
 
 /// Runtime configuration for [`IngestSession<ReadOnly>`].
 #[derive(Debug, Clone)]
@@ -62,11 +72,13 @@ impl Default for IngestConfig {
 
 /// Type-state TikTok Live ingestion session.
 ///
-/// `IngestSession<ReadOnly>` strictly ingests WebSocket Protobuf frames and emits
-/// normalized [`CoreEvent`] values; it has no outbound chat/moderation APIs.
+/// - `IngestSession<ReadOnly>` (default) strictly ingests WebSocket Protobuf frames and
+///   emits normalized [`CoreEvent`] values; it has zero outbound chat/moderation APIs.
+/// - `IngestSession<Authenticated>` attaches a gated [`ActionDispatcher`] while keeping
+///   ingestion uninterrupted even if the outbound circuit breaker opens.
 pub struct IngestSession<Mode = ReadOnly> {
     config: IngestConfig,
-    _mode: PhantomData<Mode>,
+    mode: Mode,
 }
 
 impl Default for IngestSession<ReadOnly> {
@@ -76,18 +88,30 @@ impl Default for IngestSession<ReadOnly> {
 }
 
 impl IngestSession<ReadOnly> {
-    /// Constructs a new read-only ingestion session.
+    /// Constructs a new read-only ingestion session (zero outbound write capabilities).
     #[must_use]
     pub fn new_read_only(config: IngestConfig) -> Self {
         Self {
             config,
-            _mode: PhantomData,
+            mode: ReadOnly,
+        }
+    }
+
+    /// Explicitly upgrades this session into `IngestSession<Authenticated>` by attaching
+    /// a rate-limited, circuit-broken [`ActionDispatcher`].
+    #[must_use]
+    pub fn into_authenticated(
+        self,
+        dispatcher: Arc<ActionDispatcher>,
+    ) -> IngestSession<Authenticated> {
+        IngestSession {
+            config: self.config,
+            mode: Authenticated { dispatcher },
         }
     }
 
     /// Runs the SRS Section 4.4 connection lifecycle state machine until
-    /// `cancel` is triggered or a terminal `FatalError` is reached:
-    /// `Disconnected -> Signing -> Connecting -> Connected -> Reconnecting -> FatalError`.
+    /// `cancel` is triggered or a terminal `FatalError` is reached.
     pub async fn run(
         self,
         room_handle: String,
@@ -96,6 +120,66 @@ impl IngestSession<ReadOnly> {
         state_tx: watch::Sender<ConnectionState>,
         cancel: CancellationToken,
     ) {
+        run_ingest_loop(self.config, room_handle, signer, event_tx, state_tx, cancel).await;
+    }
+}
+
+impl IngestSession<Authenticated> {
+    /// Constructs an authenticated ingestion session (explicit opt-in only).
+    #[must_use]
+    pub fn new_authenticated(config: IngestConfig, dispatcher: Arc<ActionDispatcher>) -> Self {
+        Self {
+            config,
+            mode: Authenticated { dispatcher },
+        }
+    }
+
+    /// Returns a reference to the gated outbound [`ActionDispatcher`].
+    #[must_use]
+    pub fn dispatcher(&self) -> &Arc<ActionDispatcher> {
+        &self.mode.dispatcher
+    }
+
+    /// Dispatches an outbound TikTok action through the attached [`ActionDispatcher`].
+    pub async fn dispatch_action(
+        &self,
+        room_id: Option<&str>,
+        action: OutboundAction,
+    ) -> Result<(), ActionError> {
+        self.mode.dispatcher.dispatch(room_id, action).await
+    }
+
+    /// Downgrades back to `IngestSession<ReadOnly>`, dropping the outbound dispatcher handle.
+    #[must_use]
+    pub fn into_read_only(self) -> IngestSession<ReadOnly> {
+        IngestSession {
+            config: self.config,
+            mode: ReadOnly,
+        }
+    }
+
+    /// Runs the SRS Section 4.4 connection lifecycle state machine. Read-only ingestion
+    /// continues uninterrupted even if the outbound circuit breaker transitions to `Open`.
+    pub async fn run(
+        self,
+        room_handle: String,
+        signer: Arc<dyn SignatureProvider>,
+        event_tx: mpsc::Sender<CoreEvent>,
+        state_tx: watch::Sender<ConnectionState>,
+        cancel: CancellationToken,
+    ) {
+        run_ingest_loop(self.config, room_handle, signer, event_tx, state_tx, cancel).await;
+    }
+}
+
+async fn run_ingest_loop(
+    config: IngestConfig,
+    room_handle: String,
+    signer: Arc<dyn SignatureProvider>,
+    event_tx: mpsc::Sender<CoreEvent>,
+    state_tx: watch::Sender<ConnectionState>,
+    cancel: CancellationToken,
+) {
         let normalized_handle = match normalize_room_handle(&room_handle) {
             Ok(h) => format!("@{h}"),
             Err(err) => {
@@ -110,9 +194,9 @@ impl IngestSession<ReadOnly> {
         };
 
         let mut backoff = ExponentialBackoff::new(
-            self.config.initial_backoff,
-            self.config.max_backoff,
-            self.config.healthy_reset,
+            config.initial_backoff,
+            config.max_backoff,
+            config.healthy_reset,
         );
         let mut cursor: Option<String> = None;
 
@@ -144,7 +228,7 @@ impl IngestSession<ReadOnly> {
                 Ok(params) => params,
                 Err(err) if err.is_retryable() => {
                     if !schedule_reconnect(
-                        &self.config,
+                        &config,
                         &mut backoff,
                         &normalized_handle,
                         err.to_string(),
@@ -201,14 +285,14 @@ impl IngestSession<ReadOnly> {
                     publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
                     return;
                 }
-                res = tokio::time::timeout(self.config.handshake_timeout, connect_async(ws_request)) => res,
+                res = tokio::time::timeout(config.handshake_timeout, connect_async(ws_request)) => res,
             };
 
             let ws_stream = match connect_res {
                 Ok(Ok((stream, _response))) => stream,
                 Ok(Err(err)) => {
                     if !schedule_reconnect(
-                        &self.config,
+                        &config,
                         &mut backoff,
                         &normalized_handle,
                         format!("WebSocket handshake failed: {err}"),
@@ -224,7 +308,7 @@ impl IngestSession<ReadOnly> {
                 }
                 Err(_) => {
                     if !schedule_reconnect(
-                        &self.config,
+                        &config,
                         &mut backoff,
                         &normalized_handle,
                         "WebSocket handshake timed out".to_owned(),
@@ -253,7 +337,7 @@ impl IngestSession<ReadOnly> {
             .await;
 
             let (mut ws_write, mut ws_read) = ws_stream.split();
-            let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval);
+            let mut heartbeat = tokio::time::interval(config.heartbeat_interval);
             heartbeat.tick().await; // consume immediate first tick
 
             let disconnect_reason = loop {
@@ -337,7 +421,7 @@ impl IngestSession<ReadOnly> {
 
             backoff.reset_if_healthy(connected_since);
             if !schedule_reconnect(
-                &self.config,
+                &config,
                 &mut backoff,
                 &normalized_handle,
                 disconnect_reason,
@@ -350,7 +434,6 @@ impl IngestSession<ReadOnly> {
                 return;
             }
         }
-    }
 }
 
 fn build_ws_request(

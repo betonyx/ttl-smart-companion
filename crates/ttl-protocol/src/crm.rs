@@ -73,7 +73,7 @@ impl Default for ViewerQuery {
     }
 }
 
-/// Configurable thresholds for automatic Viewer CRM tags (`Regular`, `VIP`).
+/// Configurable thresholds for automatic Viewer CRM tags (`Regular`, `VIP`, `Troll`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrmAutoTagConfig {
@@ -83,6 +83,8 @@ pub struct CrmAutoTagConfig {
     pub regular_session_threshold: u64,
     /// Minimum lifetime coins gifted required for the `VIP` auto-tag.
     pub vip_coins_threshold: u64,
+    /// Minimum applied moderation strikes required for the automatic `Troll` tag (`0` disables).
+    pub troll_strike_threshold: u64,
 }
 
 impl Default for CrmAutoTagConfig {
@@ -91,6 +93,7 @@ impl Default for CrmAutoTagConfig {
             regular_message_threshold: 20,
             regular_session_threshold: 3,
             vip_coins_threshold: 500,
+            troll_strike_threshold: 3,
         }
     }
 }

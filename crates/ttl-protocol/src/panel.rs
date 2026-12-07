@@ -39,6 +39,8 @@ impl PanelId {
     pub const CORE_GIFTS_GOALS: &'static str = "core.gifts_goals";
     /// Core searchable Viewer CRM and profile inspector panel.
     pub const CORE_VIEWER_CRM: &'static str = "core.viewer_crm";
+    /// Core moderation audit log, AutoMod settings, and circuit breaker control panel.
+    pub const CORE_MOD_AUDIT: &'static str = "core.mod_audit";
     /// Core synthetic emitter and `.jsonl` session recorder/replayer panel.
     pub const CORE_SESSION_REPLAY: &'static str = "core.session_replay";
     /// Core storage diagnostics and `SystemHealth` monitor panel.
