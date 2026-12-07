@@ -210,6 +210,16 @@ impl TtlApp {
         }
     }
 
+    fn sync_signer_settings(&mut self) {
+        self.config.signer_mode = self.signer_mode_draft;
+        self.config.signer_url = self.signer_url_input.trim().to_owned();
+        self.persist_config_if_writable();
+        let _ = self.core.try_send_command(CoreCommand::UpdateSignerSettings {
+            mode: self.config.signer_mode,
+            signer_url: self.config.signer_url.clone(),
+        });
+    }
+
     fn persist_layout(&mut self) {
         if self.core.diagnostics().mode != StorageMode::ReadWrite {
             self.status_toast = Some(self.i18n.t("health.mode.read_only").to_owned());
@@ -461,14 +471,16 @@ impl TtlApp {
                     );
                 });
 
-                if self.signer_mode_draft == TikTokSignerMode::EulerStream
-                    && prev_mode != TikTokSignerMode::EulerStream
-                    && (self.signer_url_input.trim().is_empty()
-                        || self
-                            .signer_url_input
-                            .contains("tiktok.eulerstream.com/webcast/fetch"))
-                {
-                    self.signer_url_input = DEFAULT_SIGNER_URL.to_owned();
+                if self.signer_mode_draft != prev_mode {
+                    if self.signer_mode_draft == TikTokSignerMode::EulerStream
+                        && (self.signer_url_input.trim().is_empty()
+                            || self
+                                .signer_url_input
+                                .contains("tiktok.eulerstream.com/webcast/fetch"))
+                    {
+                        self.signer_url_input = DEFAULT_SIGNER_URL.to_owned();
+                    }
+                    self.sync_signer_settings();
                 }
 
                 ui.add_space(6.0);
@@ -542,6 +554,7 @@ impl TtlApp {
                                 match save_res {
                                     Ok(()) => {
                                         let _ = self.core.try_set_signer_api_key(Some(api_key));
+                                        self.sync_signer_settings();
                                         self.signer_api_key_draft.zeroize();
                                         self.status_toast = Some(
                                             self.i18n.t("settings.signer.key_saved").to_owned(),
@@ -584,13 +597,7 @@ impl TtlApp {
 
                 ui.add_space(6.0);
                 if ui.button(self.i18n.t("toolbar.save_settings")).clicked() {
-                    self.config.signer_mode = self.signer_mode_draft;
-                    self.config.signer_url = self.signer_url_input.trim().to_owned();
-                    self.persist_config_if_writable();
-                    let _ = self.core.try_send_command(CoreCommand::UpdateSignerSettings {
-                        mode: self.config.signer_mode,
-                        signer_url: self.config.signer_url.clone(),
-                    });
+                    self.sync_signer_settings();
                     self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
                 }
 

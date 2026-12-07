@@ -4,6 +4,8 @@
 //! multi-threaded `tokio` runtime for `ttl-core`, and runs the native `eframe`
 //! (`glow` OpenGL default, optional `wgpu`) UI loop on the main OS thread.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(not(any(feature = "glow", feature = "wgpu")))]
 compile_error!("Enable either the `glow` (default) or `wgpu` Cargo feature on `ttl-app`.");
 

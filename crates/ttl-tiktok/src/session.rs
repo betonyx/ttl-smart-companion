@@ -180,6 +180,7 @@ async fn run_ingest_loop(
     state_tx: watch::Sender<ConnectionState>,
     cancel: CancellationToken,
 ) {
+        let provider_name = signer.provider_name();
         let clean_handle = match normalize_room_handle(&room_handle) {
             Ok(h) => h,
             Err(err) => {
@@ -188,7 +189,7 @@ async fn run_ingest_loop(
                     code: err.code().to_owned(),
                     message: err.to_string(),
                 };
-                publish_state(&state_tx, &event_tx, state).await;
+                publish_state(&state_tx, &event_tx, state, provider_name).await;
                 return;
             }
         };
@@ -203,7 +204,7 @@ async fn run_ingest_loop(
 
         loop {
             if cancel.is_cancelled() {
-                publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
+                publish_state(&state_tx, &event_tx, ConnectionState::Disconnected, provider_name).await;
                 return;
             }
 
@@ -214,12 +215,13 @@ async fn run_ingest_loop(
                 ConnectionState::Signing {
                     room_handle: display_handle.clone(),
                 },
+                provider_name,
             )
             .await;
 
             let signed = tokio::select! {
                 () = cancel.cancelled() => {
-                    publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
+                    publish_state(&state_tx, &event_tx, ConnectionState::Disconnected, provider_name).await;
                     return;
                 }
                 res = signer.sign_room_url(&clean_handle, cursor.as_deref()) => res,
@@ -230,6 +232,7 @@ async fn run_ingest_loop(
                 Err(err) if err.is_retryable() => {
                     warn!(
                         room = %clean_handle,
+                        provider = provider_name,
                         code = err.code(),
                         error = %err,
                         "Retryable TikTok signer failure"
@@ -242,6 +245,7 @@ async fn run_ingest_loop(
                         &state_tx,
                         &event_tx,
                         &cancel,
+                        provider_name,
                     )
                     .await
                     {
@@ -252,6 +256,7 @@ async fn run_ingest_loop(
                 Err(err) => {
                     warn!(
                         room = %clean_handle,
+                        provider = provider_name,
                         code = err.code(),
                         error = %err,
                         "Fatal TikTok signer failure"
@@ -261,7 +266,7 @@ async fn run_ingest_loop(
                         code: err.code().to_owned(),
                         message: err.to_string(),
                     };
-                    publish_state(&state_tx, &event_tx, state).await;
+                    publish_state(&state_tx, &event_tx, state, provider_name).await;
                     return;
                 }
             };
@@ -277,6 +282,7 @@ async fn run_ingest_loop(
                 ConnectionState::Connecting {
                     room_handle: display_handle.clone(),
                 },
+                provider_name,
             )
             .await;
 
@@ -288,14 +294,14 @@ async fn run_ingest_loop(
                         code: "TIKTOK_INVALID_WS_URL".to_owned(),
                         message: err,
                     };
-                    publish_state(&state_tx, &event_tx, state).await;
+                    publish_state(&state_tx, &event_tx, state, provider_name).await;
                     return;
                 }
             };
 
             let connect_res = tokio::select! {
                 () = cancel.cancelled() => {
-                    publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
+                    publish_state(&state_tx, &event_tx, ConnectionState::Disconnected, provider_name).await;
                     return;
                 }
                 res = tokio::time::timeout(config.handshake_timeout, connect_async(ws_request)) => res,
@@ -312,6 +318,7 @@ async fn run_ingest_loop(
                         &state_tx,
                         &event_tx,
                         &cancel,
+                        provider_name,
                     )
                     .await
                     {
@@ -328,6 +335,7 @@ async fn run_ingest_loop(
                         &state_tx,
                         &event_tx,
                         &cancel,
+                        provider_name,
                     )
                     .await
                     {
@@ -346,6 +354,7 @@ async fn run_ingest_loop(
                     room_handle: display_handle.clone(),
                     room_id: params.room_id.clone(),
                 },
+                provider_name,
             )
             .await;
 
@@ -357,7 +366,7 @@ async fn run_ingest_loop(
                 tokio::select! {
                     () = cancel.cancelled() => {
                         let _ = ws_write.send(WsMessage::Close(None)).await;
-                        publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
+                        publish_state(&state_tx, &event_tx, ConnectionState::Disconnected, provider_name).await;
                         return;
                     }
                     _ = heartbeat.tick() => {
@@ -394,7 +403,7 @@ async fn run_ingest_loop(
                                         }
                                         for event in decoded.events {
                                             if event_tx.send(event).await.is_err() {
-                                                publish_state(&state_tx, &event_tx, ConnectionState::Disconnected).await;
+                                                publish_state(&state_tx, &event_tx, ConnectionState::Disconnected, provider_name).await;
                                                 return;
                                             }
                                         }
@@ -441,6 +450,7 @@ async fn run_ingest_loop(
                 &state_tx,
                 &event_tx,
                 &cancel,
+                provider_name,
             )
             .await
             {
@@ -468,6 +478,7 @@ fn build_ws_request(
     Ok(req)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn schedule_reconnect(
     config: &IngestConfig,
     backoff: &mut ExponentialBackoff,
@@ -476,6 +487,7 @@ async fn schedule_reconnect(
     state_tx: &watch::Sender<ConnectionState>,
     event_tx: &mpsc::Sender<CoreEvent>,
     cancel: &CancellationToken,
+    provider_name: &str,
 ) -> bool {
     if backoff.attempts() >= config.max_retries {
         let state = ConnectionState::FatalError {
@@ -486,7 +498,7 @@ async fn schedule_reconnect(
                 config.max_retries
             ),
         };
-        publish_state(state_tx, event_tx, state).await;
+        publish_state(state_tx, event_tx, state, provider_name).await;
         return false;
     }
 
@@ -501,12 +513,13 @@ async fn schedule_reconnect(
             next_retry_ms: delay_ms,
             reason,
         },
+        provider_name,
     )
     .await;
 
     tokio::select! {
         () = cancel.cancelled() => {
-            publish_state(state_tx, event_tx, ConnectionState::Disconnected).await;
+            publish_state(state_tx, event_tx, ConnectionState::Disconnected, provider_name).await;
             false
         }
         () = tokio::time::sleep(delay) => true,
@@ -517,14 +530,20 @@ async fn publish_state(
     state_tx: &watch::Sender<ConnectionState>,
     event_tx: &mpsc::Sender<CoreEvent>,
     state: ConnectionState,
+    provider_name: &str,
 ) {
-    let health = state_to_health_event(&state);
-    info!(state = state.label(), code = %health.code, "TikTok ingest state transition");
+    let health = state_to_health_event(&state, provider_name);
+    info!(
+        state = state.label(),
+        provider = provider_name,
+        code = %health.code,
+        "TikTok ingest state transition"
+    );
     let _ = state_tx.send(state);
     let _ = event_tx.send(CoreEvent::SystemHealth(Box::new(health))).await;
 }
 
-fn state_to_health_event(state: &ConnectionState) -> SystemHealthEvent {
+fn state_to_health_event(state: &ConnectionState, provider_name: &str) -> SystemHealthEvent {
     match state {
         ConnectionState::Disconnected => SystemHealthEvent {
             subsystem: HealthSubsystem::TikTokIngest,
@@ -536,7 +555,7 @@ fn state_to_health_event(state: &ConnectionState) -> SystemHealthEvent {
             subsystem: HealthSubsystem::TikTokIngest,
             severity: HealthSeverity::Info,
             code: "TIKTOK_SIGNING".to_owned(),
-            message: format!("Signing WebSocket URL for {room_handle}."),
+            message: format!("Signing WebSocket URL for {room_handle} via {provider_name}."),
         },
         ConnectionState::Connecting { room_handle } => SystemHealthEvent {
             subsystem: HealthSubsystem::TikTokIngest,

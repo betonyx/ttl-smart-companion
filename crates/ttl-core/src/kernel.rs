@@ -1132,7 +1132,20 @@ async fn run_command_router(
                         ctx.signer_url = signer_url.clone();
                         if let Ok(mut guard) = ctx.status.write() {
                             guard.signer_mode = mode;
-                            guard.signer_url = signer_url;
+                            guard.signer_url = signer_url.clone();
+                        }
+                        if ctx.storage.mode() == StorageMode::ReadWrite {
+                            let config_path = ctx.paths.config_path();
+                            let mut persisted: AppConfig =
+                                load_or_default_toml(&config_path).unwrap_or_default();
+                            persisted.signer_mode = mode;
+                            persisted.signer_url = signer_url;
+                            if let Err(err) = write_toml_atomic(&config_path, &persisted) {
+                                warn!(
+                                    error = %err,
+                                    "Failed persisting updated signer settings to config.toml"
+                                );
+                            }
                         }
                     }
                     CoreCommand::UpdateViewerNotes { user_id, notes } => {
@@ -2052,6 +2065,122 @@ mod tests {
         assert_eq!(executed.len(), 2);
         assert!(matches!(executed[0], OutboundAction::MuteUser { .. }));
         assert!(matches!(executed[1], OutboundAction::UnmuteUser { .. }));
+
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_provider_switching_takes_effect_on_next_connect_without_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path());
+        let kernel = CoreKernel::start(paths.clone(), StorageOpenOptions::default()).unwrap();
+        let handle = kernel.handle();
+        let mut bus_rx = handle.subscribe();
+
+        // Kernel starts in DirectLocal mode by default.
+        assert_eq!(
+            handle.status_snapshot().signer_mode,
+            TikTokSignerMode::DirectLocal
+        );
+
+        // Spawn a mock EulerStream HTTP server that responds to /webcast/room_info with 401
+        // so we can deterministically verify that ConnectTikTok hits EulerStream (not DirectLocal)
+        // with the stored API key and logs `[TIKTOK_SIGNING] ... via EulerStream`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let euler_addr = listener.local_addr().unwrap();
+        let euler_url = format!("http://{euler_addr}");
+
+        let mock_euler = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = br#"{"code":401,"message":"Invalid test key"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            let _ = socket.shutdown().await;
+            req
+        });
+
+        // Switch provider dynamically from DirectLocal -> EulerStream without restarting kernel.
+        handle
+            .try_set_signer_api_key(Some(SignerApiKey::new("dynamic_euler_key_99".to_owned())))
+            .unwrap();
+        handle
+            .send_command(CoreCommand::UpdateSignerSettings {
+                mode: TikTokSignerMode::EulerStream,
+                signer_url: euler_url.clone(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let snap = handle.status_snapshot();
+        assert_eq!(snap.signer_mode, TikTokSignerMode::EulerStream);
+        assert_eq!(snap.signer_url, euler_url);
+        assert!(snap.has_signer_api_key);
+
+        // Verify atomic persistence to ./data/config.toml (and zero API key leakage).
+        let persisted: AppConfig = load_or_default_toml(&paths.config_path()).unwrap();
+        assert_eq!(persisted.signer_mode, TikTokSignerMode::EulerStream);
+        assert_eq!(persisted.signer_url, euler_url);
+        let raw_toml = std::fs::read_to_string(paths.config_path()).unwrap();
+        assert!(!raw_toml.contains("dynamic_euler_key_99"));
+
+        // Connect immediately without restarting kernel.
+        handle
+            .send_command(CoreCommand::ConnectTikTok {
+                room_handle: "@g4p_".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let captured_req = tokio::time::timeout(Duration::from_secs(5), mock_euler)
+            .await
+            .expect("EulerStream mock server should be hit on next Connect")
+            .unwrap();
+        assert!(
+            captured_req.starts_with("GET /webcast/room_info?unique_id=g4p_ HTTP/1.1"),
+            "unexpected request: {captured_req}"
+        );
+        assert!(
+            captured_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: dynamic_euler_key_99"),
+            "expected API key header in request"
+        );
+
+        // Verify Event Bus emitted [TIKTOK_SIGNING] mentioning EulerStream and [TIKTOK_SIGNER_HTTP_ERROR].
+        let mut saw_signing_euler = false;
+        let mut saw_http_error = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_signing_euler && saw_http_error) {
+            if let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(300), bus_rx.recv()).await
+                && let CoreEvent::SystemHealth(health) = &env.payload
+            {
+                if health.code == "TIKTOK_SIGNING" && health.message.contains("via EulerStream") {
+                    saw_signing_euler = true;
+                }
+                if health.code == "TIKTOK_SIGNER_HTTP_ERROR" && health.message.contains("401") {
+                    saw_http_error = true;
+                }
+            }
+        }
+        assert!(
+            saw_signing_euler,
+            "expected TIKTOK_SIGNING health event to include 'via EulerStream'"
+        );
+        assert!(
+            saw_http_error,
+            "expected TIKTOK_SIGNER_HTTP_ERROR health event with HTTP 401"
+        );
 
         kernel.shutdown().await;
     }
