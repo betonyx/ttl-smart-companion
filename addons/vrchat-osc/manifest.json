@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "id": "vrchat-osc",
+  "name": "VRChat OSC Bridge",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Triggers VRChat avatar parameters (with timed auto-revert pulses) and Chatbox messages from TikTok Live gifts, follows, and automation rules.",
+  "entry_command": {
+    "windows": ["vrchat-osc.exe"],
+    "linux": ["./vrchat-osc"]
+  },
+  "capabilities": [
+    "events:read",
+    "crm:meta_write"
+  ],
+  "default_subscriptions": ["Chat", "Gift", "Follow"],
+  "overlays": [],
+  "locales": [],
+  "settings_schema": [
+    {
+      "key": "osc_host",
+      "type": "string",
+      "label": "VRChat OSC Host",
+      "description": "Loopback or LAN host running VRChat.",
+      "default": "127.0.0.1"
+    },
+    {
+      "key": "osc_port",
+      "type": "int",
+      "label": "VRChat OSC UDP Port",
+      "description": "VRChat default inbound OSC port is 9000.",
+      "min": 1024,
+      "max": 65535,
+      "default": 9000
+    },
+    {
+      "key": "chatbox_enabled",
+      "type": "toggle",
+      "label": "Mirror Gifts & Follows to VRChat Chatbox",
+      "default": true
+    },
+    {
+      "key": "gift_pulse_sec",
+      "type": "slider",
+      "label": "Avatar Toggle Duration (s)",
+      "min": 0.5,
+      "max": 10.0,
+      "step": 0.5,
+      "default": 3.0
+    },
+    {
+      "key": "target_mode",
+      "type": "select",
+      "label": "Trigger Mode",
+      "options": ["all_gifts", "vip_only", "min_coins"],
+      "default": "all_gifts"
+    },
+    {
+      "key": "min_coins",
+      "type": "int",
+      "label": "Minimum Coins (when mode = min_coins)",
+      "min": 1,
+      "max": 100000,
+      "default": 50
+    },
+    {
+      "key": "gift_param_map",
+      "type": "string",
+      "label": "Gift-to-Parameter Map",
+      "description": "Comma-separated GiftName=AvatarParam pairs (e.g. Rose=GiftRose,default=GiftSparkle).",
+      "default": "Rose=GiftRose,Galaxy=GiftGalaxy,default=GiftSparkle"
+    }
+  ]
+}

@@ -9,8 +9,14 @@ members = [
     "crates/ttl-audio",
     "crates/ttl-overlay-host",
     "crates/ttl-addons",
+    "crates/ttl-addon-sdk",
     "crates/ttl-core",
     "crates/ttl-app",
+    "addons/vrchat-osc",
+    "addons/stream-control",
+    "addons/local-economy",
+    "addons/spotify-queue",
+    "addons/live-buddies",
 ]
 
 [workspace.package]
@@ -41,6 +47,7 @@ ttl-obs = { path = "crates/ttl-obs" }
 ttl-audio = { path = "crates/ttl-audio" }
 ttl-overlay-host = { path = "crates/ttl-overlay-host" }
 ttl-addons = { path = "crates/ttl-addons" }
+ttl-addon-sdk = { path = "crates/ttl-addon-sdk" }
 ttl-core = { path = "crates/ttl-core" }
 
 anyhow = "1.0"

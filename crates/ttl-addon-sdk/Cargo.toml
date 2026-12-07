@@ -1,0 +1,31 @@
+[package]
+name = "ttl-addon-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ttl-protocol = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+ttl-addons = { workspace = true }
+ttl-core = { workspace = true }
+ttl-overlay-host = { workspace = true }
+ttl-storage = { workspace = true }
+
