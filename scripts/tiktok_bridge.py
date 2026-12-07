@@ -17,12 +17,18 @@ from collections import deque
 import json
 import os
 import sys
+import threading
 from typing import Any
+
+MAX_STDIN_LINE_BYTES = 64 * 1024
+_STDOUT_LOCK = threading.Lock()
 
 
 def emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 try:
@@ -69,7 +75,12 @@ except ImportError:
 
 def _extract_user_fields(user: Any) -> tuple[str, str, str]:
     """Returns (unique_id, numeric_id, nickname) safely."""
-    unique_id = str(getattr(user, "unique_id", "") or getattr(user, "display_id", "") or "").strip()
+    unique_id = str(
+        getattr(user, "unique_id", "")
+        or getattr(user, "display_id", "")
+        or getattr(user, "username", "")
+        or ""
+    ).strip()
     raw_id = getattr(user, "id", None) or getattr(user, "user_id", None)
     numeric_id = str(raw_id).strip() if raw_id not in (None, 0, "") else ""
     if not unique_id:
@@ -85,6 +96,8 @@ class Bridge:
         self.api_key = api_key.strip()
         self.seen_ids: deque[Any] = deque(maxlen=600)
         self.seen_set: set[Any] = set()
+        self.active_client: Any = None
+        self.active_room_id: str = ""
 
     def is_dup(self, msg_id: Any) -> bool:
         if not msg_id:
@@ -98,9 +111,250 @@ class Bridge:
         self.seen_set.add(msg_id)
         return False
 
+    def _emit_action_result(
+        self,
+        request_id: str,
+        ok: bool,
+        error: str = "",
+        status: int | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "type": "action_result",
+            "ok": ok,
+        }
+        if request_id:
+            payload["request_id"] = request_id
+        if status is not None:
+            payload["status"] = status
+        if error:
+            payload["error"] = error[:240]
+        emit(payload)
+
+    def _get_http_client(self, client: Any) -> Any:
+        web = getattr(client, "web", None)
+        if web is None:
+            return None
+        for attr in ("_http", "client", "_client", "http"):
+            candidate = getattr(web, attr, None)
+            if candidate is not None and hasattr(candidate, "post"):
+                return candidate
+        return None
+
+    async def _execute_action(self, cmd: dict[str, Any]) -> None:
+        request_id = str(cmd.get("request_id") or "").strip()
+        action = str(cmd.get("action") or "").strip().lower()
+
+        if not self.session_id:
+            self._emit_action_result(
+                request_id,
+                ok=False,
+                status=401,
+                error="No moderator bot sessionid|tt-target-idc configured.",
+            )
+            return
+
+        client = self.active_client
+        room_id = self.active_room_id or str(getattr(client, "room_id", "") or "").strip()
+        if client is None or not room_id:
+            self._emit_action_result(
+                request_id,
+                ok=False,
+                status=400,
+                error="Bridge is not currently connected to an active TikTok Live room.",
+            )
+            return
+
+        try:
+            web = getattr(client, "web", None)
+            if action == "send_chat":
+                text = str(cmd.get("text") or "").strip()
+                if not text:
+                    self._emit_action_result(request_id, ok=False, status=400, error="Empty chat text.")
+                    return
+                if web is not None and hasattr(web, "send_room_chat"):
+                    await web.send_room_chat(room_id=int(room_id) if room_id.isdigit() else room_id, content=text)
+                    self._emit_action_result(request_id, ok=True, status=200)
+                    return
+                endpoint = "https://webcast.tiktok.com/webcast/room/chat/"
+                data: dict[str, Any] = {"room_id": room_id, "content": text}
+            elif action == "mute":
+                user_id = str(cmd.get("user_id") or "").strip()
+                duration_secs = int(cmd.get("duration_secs") or 300)
+                if not user_id:
+                    self._emit_action_result(request_id, ok=False, status=400, error="Missing user_id.")
+                    return
+                endpoint = "https://webcast.tiktok.com/webcast/room/silence/"
+                data = {"room_id": room_id, "user_id": user_id, "duration": duration_secs}
+            elif action == "unmute":
+                user_id = str(cmd.get("user_id") or "").strip()
+                if not user_id:
+                    self._emit_action_result(request_id, ok=False, status=400, error="Missing user_id.")
+                    return
+                endpoint = "https://webcast.tiktok.com/webcast/room/unsilence/"
+                data = {"room_id": room_id, "user_id": user_id}
+            elif action == "ban":
+                user_id = str(cmd.get("user_id") or "").strip()
+                if not user_id:
+                    self._emit_action_result(request_id, ok=False, status=400, error="Missing user_id.")
+                    return
+                endpoint = "https://webcast.tiktok.com/webcast/room/kick/"
+                data = {"room_id": room_id, "user_id": user_id}
+            elif action == "pin":
+                msg_id = str(cmd.get("message_id") or "").strip()
+                if not msg_id:
+                    self._emit_action_result(request_id, ok=False, status=400, error="Missing message_id.")
+                    return
+                endpoint = "https://webcast.tiktok.com/webcast/room/pin/"
+                data = {"room_id": room_id, "msg_id": msg_id}
+            else:
+                self._emit_action_result(
+                    request_id,
+                    ok=False,
+                    status=400,
+                    error=f"Unsupported bridge action: {action}",
+                )
+                return
+
+            http_client = self._get_http_client(client)
+            if http_client is None:
+                self._emit_action_result(
+                    request_id,
+                    ok=False,
+                    status=500,
+                    error="TikTokLive web HTTP client is unavailable.",
+                )
+                return
+
+            resp = await http_client.post(
+                endpoint,
+                params={"aid": "1988"},
+                data=data,
+            )
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            body_text = str(getattr(resp, "text", "") or "")
+            lower_body = body_text.lower()
+
+            if status_code == 429:
+                self._emit_action_result(
+                    request_id, ok=False, status=429, error="TikTok HTTP 429 rate limited."
+                )
+                return
+            if status_code in (401, 403):
+                self._emit_action_result(
+                    request_id,
+                    ok=False,
+                    status=status_code,
+                    error=f"TikTok rejected session credentials (HTTP {status_code}).",
+                )
+                return
+            if (
+                "captcha" in lower_body
+                or "verify_check" in lower_body
+                or "slardarwaf" in lower_body
+                or "waf_js" in lower_body
+            ):
+                self._emit_action_result(
+                    request_id,
+                    ok=False,
+                    status=status_code or 403,
+                    error="TikTok captcha/WAF challenge blocked outbound action.",
+                )
+                return
+            if status_code < 200 or status_code >= 300:
+                self._emit_action_result(
+                    request_id,
+                    ok=False,
+                    status=status_code,
+                    error=f"TikTok returned HTTP {status_code}.",
+                )
+                return
+
+            try:
+                parsed = json.loads(body_text) if body_text.strip().startswith("{") else {}
+                api_status = parsed.get("status_code", 0) if isinstance(parsed, dict) else 0
+                if api_status not in (0, None):
+                    detail = ""
+                    if isinstance(parsed.get("data"), dict):
+                        detail = str(
+                            parsed["data"].get("prompts")
+                            or parsed["data"].get("message")
+                            or ""
+                        )
+                    if not detail:
+                        detail = str(parsed.get("message") or f"TikTok status_code={api_status}")
+                    mapped_http = 401 if api_status in (401, 403, 20003) else 400
+                    self._emit_action_result(
+                        request_id,
+                        ok=False,
+                        status=mapped_http,
+                        error=detail,
+                    )
+                    return
+            except Exception:
+                pass
+
+            self._emit_action_result(request_id, ok=True, status=status_code)
+        except Exception as err:
+            err_name = type(err).__name__
+            err_msg = str(err).replace("\n", " ")[:180]
+            self._emit_action_result(
+                request_id,
+                ok=False,
+                error=f"{err_name}: {err_msg}",
+            )
+
+    def _start_stdin_reader(
+        self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[dict[str, Any]]
+    ) -> None:
+        def _reader_thread() -> None:
+            while True:
+                try:
+                    raw = sys.stdin.readline(MAX_STDIN_LINE_BYTES + 1)
+                except Exception:
+                    break
+                if not raw:
+                    break
+                if len(raw) > MAX_STDIN_LINE_BYTES:
+                    # Drain rest of oversized line without buffering it.
+                    if not raw.endswith("\n"):
+                        try:
+                            sys.stdin.readline()
+                        except Exception:
+                            break
+                    continue
+                trimmed = raw.strip()
+                if not trimmed:
+                    continue
+                try:
+                    parsed = json.loads(trimmed)
+                except Exception:
+                    continue
+                if isinstance(parsed, dict) and "action" in parsed:
+                    loop.call_soon_threadsafe(queue.put_nowait, parsed)
+
+        thread = threading.Thread(target=_reader_thread, name="ttl-bridge-stdin", daemon=True)
+        thread.start()
+
+    async def _action_consumer(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        while True:
+            cmd = await queue.get()
+            await self._execute_action(cmd)
+
     async def run_forever(self) -> None:
         if self.api_key:
             WebDefaults.tiktok_sign_api_key = self.api_key
+
+        loop = asyncio.get_running_loop()
+        action_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+        self._start_stdin_reader(loop, action_queue)
+        consumer_task = asyncio.create_task(self._action_consumer(action_queue))
+
+        try:
+            await self._run_ingest_loop()
+        finally:
+            consumer_task.cancel()
+
+    async def _run_ingest_loop(self) -> None:
 
         while True:
             emit(
@@ -112,6 +366,8 @@ class Bridge:
             )
             try:
                 client = TikTokLiveClient(unique_id=self.username)
+                self.active_client = client
+                self.active_room_id = ""
                 if self.session_id:
                     if "|" in self.session_id:
                         sid, idc = [x.strip() for x in self.session_id.split("|", 1)]
@@ -124,6 +380,7 @@ class Bridge:
                 async def on_connect(event: ConnectEvent) -> None:
                     room_id_val = getattr(event, "room_id", None) or getattr(client, "room_id", None)
                     room_id_str = str(room_id_val) if room_id_val else ""
+                    self.active_room_id = room_id_str
                     payload: dict[str, Any] = {
                         "type": "status",
                         "connected": True,
@@ -178,6 +435,7 @@ class Bridge:
 
                 @client.on(DisconnectEvent)
                 async def on_disconnect(_: DisconnectEvent) -> None:
+                    self.active_room_id = ""
                     emit(
                         {
                             "type": "status",
@@ -345,6 +603,9 @@ class Bridge:
                 )
                 sys.stderr.write(f"Bridge error ({err_name}): {err_msg}\n")
                 sys.stderr.flush()
+            finally:
+                self.active_client = None
+                self.active_room_id = ""
 
             await asyncio.sleep(4)
 

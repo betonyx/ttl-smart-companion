@@ -3,18 +3,36 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::Client;
-use tokio::sync::{Mutex, mpsc, watch};
-use ttl_protocol::{CircuitBreakerState, CoreEvent, OutboundAction};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use ttl_protocol::{
+    CircuitBreakerState, CoreEvent, HealthSeverity, HealthSubsystem, OutboundAction,
+    SystemHealthEvent,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::circuit_breaker::{BreakerPermit, CircuitBreaker, TripSignal};
 use crate::error::ActionError;
+use crate::python_bridge::BridgeOutboundRequest;
 use crate::rate_limiter::{ActionClass, OutboundRateLimiter};
+use crate::signer::DEFAULT_BROWSER_USER_AGENT;
+
+/// Default hard minimum interval between any two outbound TikTok write actions (`3500 ms`).
+/// Protects secondary moderator bot accounts from shadowbans and captcha loops.
+pub const DEFAULT_OUTBOUND_WRITE_COOLDOWN: Duration = Duration::from_millis(3500);
+
+/// Absolute minimum safety floor for configurable outbound write cooldowns (`2000 ms`).
+pub const MIN_OUTBOUND_WRITE_COOLDOWN: Duration = Duration::from_millis(2000);
+
+/// Health alert code emitted when an outbound write burst is rejected by the cooldown limiter.
+pub const TIKTOK_WRITE_RATE_LIMITED_CODE: &str = "TIKTOK_WRITE_RATE_LIMITED";
+
+/// Health alert code emitted when TikTok blocks an outbound write action (401/403/captcha/WAF).
+pub const TIKTOK_ACTION_BLOCKED_CODE: &str = "TIKTOK_ACTION_BLOCKED";
 
 /// Sensitive session cookies attached exclusively to an authenticated `HttpActionTransport`.
 /// Automatically zeroized on drop and redacted in `Debug` output.
@@ -92,6 +110,7 @@ impl HttpActionTransport {
     pub fn with_base_url(base_url: impl Into<String>, cookies: AuthSessionCookies) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
+            .user_agent(DEFAULT_BROWSER_USER_AGENT)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -109,7 +128,12 @@ impl ActionTransport for HttpActionTransport {
         room_id: Option<&str>,
         action: &OutboundAction,
     ) -> Result<(), ActionError> {
-        let room_id = room_id.unwrap_or_default();
+        let room_id = room_id.map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| {
+            ActionError::Transport(
+                "no active TikTok room_id; connect to a live room before sending outbound actions"
+                    .to_owned(),
+            )
+        })?;
         let (endpoint, body) = match action {
             OutboundAction::SendChat { text, .. } => (
                 format!("{}/room/chat/", self.base_url),
@@ -151,6 +175,7 @@ impl ActionTransport for HttpActionTransport {
             .client
             .post(&endpoint)
             .header("Cookie", cookie_header.as_str())
+            .header(reqwest::header::REFERER, "https://www.tiktok.com/")
             .json(&body)
             .send()
             .await
@@ -158,12 +183,13 @@ impl ActionTransport for HttpActionTransport {
                 if err.is_timeout() {
                     ActionError::Timeout
                 } else {
-                    ActionError::Transport(err.to_string())
+                    ActionError::Transport(err.without_url().to_string())
                 }
             })?;
 
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();
+        let lower = text.to_ascii_lowercase();
 
         if status == 429 {
             return Err(ActionError::RateLimited429);
@@ -177,8 +203,10 @@ impl ActionTransport for HttpActionTransport {
                 detail: text.chars().take(120).collect(),
             });
         }
-        if text.to_ascii_lowercase().contains("captcha")
-            || text.to_ascii_lowercase().contains("verify_check")
+        if lower.contains("captcha")
+            || lower.contains("verify_check")
+            || lower.contains("slardarwaf")
+            || lower.contains("waf_js")
         {
             return Err(ActionError::CaptchaChallenge);
         }
@@ -186,7 +214,90 @@ impl ActionTransport for HttpActionTransport {
             return Err(ActionError::Transport(format!("HTTP {status}")));
         }
 
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(status_code) = json.get("status_code").and_then(serde_json::Value::as_i64)
+            && status_code != 0
+        {
+            if status_code == 401 || status_code == 403 || status_code == 20003 {
+                return Err(ActionError::SessionInvalidated(401));
+            }
+            if status_code == 10000 || status_code == 10001 {
+                return Err(ActionError::CaptchaChallenge);
+            }
+            let prompts = json
+                .pointer("/data/prompts")
+                .or_else(|| json.pointer("/data/message"))
+                .or_else(|| json.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("TikTok rejected outbound action");
+            return Err(ActionError::Transport(format!(
+                "TikTok status_code={status_code}: {}",
+                prompts.chars().take(120).collect::<String>()
+            )));
+        }
+
         Ok(())
+    }
+}
+
+/// Dynamic [`ActionTransport`] that routes outbound actions through an active
+/// `PythonBridge` subprocess when connected via `PythonBridge`, and falls back
+/// to native [`HttpActionTransport`] for `EulerStream` / `DirectLocal` sessions.
+#[derive(Debug)]
+pub struct HybridActionTransport {
+    http: HttpActionTransport,
+    bridge_tx: Arc<StdRwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>>,
+}
+
+impl HybridActionTransport {
+    /// Creates a new hybrid transport backed by `HttpActionTransport` and a shared
+    /// optional `PythonBridge` action channel.
+    #[must_use]
+    pub fn new(
+        cookies: AuthSessionCookies,
+        bridge_tx: Arc<StdRwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>>,
+    ) -> Self {
+        Self {
+            http: HttpActionTransport::new(cookies),
+            bridge_tx,
+        }
+    }
+}
+
+#[async_trait]
+impl ActionTransport for HybridActionTransport {
+    async fn execute(
+        &self,
+        room_id: Option<&str>,
+        action: &OutboundAction,
+    ) -> Result<(), ActionError> {
+        let active_bridge = self
+            .bridge_tx
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+
+        if let Some(tx) = active_bridge {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let req = BridgeOutboundRequest {
+                action: action.clone(),
+                reply_tx,
+            };
+            if tx.send(req).await.is_err() {
+                return Err(ActionError::Transport(
+                    "PythonBridge action channel closed".to_owned(),
+                ));
+            }
+            return match tokio::time::timeout(Duration::from_secs(12), reply_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(ActionError::Transport(
+                    "PythonBridge dropped outbound action response".to_owned(),
+                )),
+                Err(_) => Err(ActionError::Timeout),
+            };
+        }
+
+        self.http.execute(room_id, action).await
     }
 }
 
@@ -261,10 +372,40 @@ impl ActionTransport for MockActionTransport {
     }
 }
 
-/// Gated outbound action dispatcher combining [`CircuitBreaker`], [`OutboundRateLimiter`],
-/// and [`ActionTransport`]. Attached exclusively to `IngestSession<Authenticated>`.
+/// Hard safety cooldown gate enforcing a minimum interval (floor `>= 2000 ms`,
+/// default `3500 ms`) between any two outbound TikTok write actions.
+#[derive(Debug)]
+struct WriteCooldownGate {
+    cooldown: Duration,
+    last_write: Option<Instant>,
+}
+
+impl WriteCooldownGate {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown: cooldown.max(MIN_OUTBOUND_WRITE_COOLDOWN),
+            last_write: None,
+        }
+    }
+
+    fn try_acquire_at(&mut self, now: Instant) -> Result<(), Duration> {
+        if let Some(prev) = self.last_write {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < self.cooldown {
+                return Err(self.cooldown.saturating_sub(elapsed));
+            }
+        }
+        self.last_write = Some(now);
+        Ok(())
+    }
+}
+
+/// Gated outbound action dispatcher combining [`CircuitBreaker`], hard write cooldown
+/// (`>= 2000 ms`, default `3500 ms`), [`OutboundRateLimiter`], and [`ActionTransport`].
+/// Attached exclusively to `IngestSession<Authenticated>`.
 pub struct ActionDispatcher {
     transport: Arc<dyn ActionTransport>,
+    write_cooldown: Mutex<WriteCooldownGate>,
     rate_limiter: Mutex<OutboundRateLimiter>,
     circuit_breaker: Mutex<CircuitBreaker>,
     breaker_state_tx: watch::Sender<CircuitBreakerState>,
@@ -280,14 +421,33 @@ impl fmt::Debug for ActionDispatcher {
 }
 
 impl ActionDispatcher {
-    /// Constructs a new [`ActionDispatcher`] with SRS 4.4 default rate limits and circuit breaker.
+    /// Constructs a new [`ActionDispatcher`] with default `3500 ms` write cooldown,
+    /// SRS 4.4 token-bucket rate limits, and circuit breaker.
     #[must_use]
     pub fn new(
         transport: Arc<dyn ActionTransport>,
         health_tx: Option<mpsc::Sender<CoreEvent>>,
     ) -> Self {
-        Self::with_components(
+        Self::with_cooldown_and_components(
             transport,
+            DEFAULT_OUTBOUND_WRITE_COOLDOWN,
+            OutboundRateLimiter::new(),
+            CircuitBreaker::new(),
+            health_tx,
+        )
+    }
+
+    /// Constructs a new [`ActionDispatcher`] with a custom write cooldown clamped to
+    /// the safety floor [`MIN_OUTBOUND_WRITE_COOLDOWN`] (`2000 ms`).
+    #[must_use]
+    pub fn with_write_cooldown(
+        transport: Arc<dyn ActionTransport>,
+        write_cooldown: Duration,
+        health_tx: Option<mpsc::Sender<CoreEvent>>,
+    ) -> Self {
+        Self::with_cooldown_and_components(
+            transport,
+            write_cooldown,
             OutboundRateLimiter::new(),
             CircuitBreaker::new(),
             health_tx,
@@ -302,10 +462,30 @@ impl ActionDispatcher {
         circuit_breaker: CircuitBreaker,
         health_tx: Option<mpsc::Sender<CoreEvent>>,
     ) -> Self {
+        Self::with_cooldown_and_components(
+            transport,
+            DEFAULT_OUTBOUND_WRITE_COOLDOWN,
+            rate_limiter,
+            circuit_breaker,
+            health_tx,
+        )
+    }
+
+    /// Constructs a dispatcher with explicit cooldown (clamped to `>= 2000 ms`), rate limiter,
+    /// and circuit breaker instances.
+    #[must_use]
+    pub fn with_cooldown_and_components(
+        transport: Arc<dyn ActionTransport>,
+        write_cooldown: Duration,
+        rate_limiter: OutboundRateLimiter,
+        circuit_breaker: CircuitBreaker,
+        health_tx: Option<mpsc::Sender<CoreEvent>>,
+    ) -> Self {
         let initial = circuit_breaker.snapshot();
         let (breaker_state_tx, _) = watch::channel(initial);
         Self {
             transport,
+            write_cooldown: Mutex::new(WriteCooldownGate::new(write_cooldown)),
             rate_limiter: Mutex::new(rate_limiter),
             circuit_breaker: Mutex::new(circuit_breaker),
             breaker_state_tx,
@@ -370,7 +550,30 @@ impl ActionDispatcher {
             });
         }
 
-        // Guard 2: Token Bucket Rate Limiter (per-class + Global Outbound Cap)
+        // Guard 2: Hard Outbound Write Cooldown (default 3500 ms, floor >= 2000 ms).
+        // Rejects excess bursts cleanly with TIKTOK_WRITE_RATE_LIMITED instead of
+        // hammering TikTok endpoints.
+        let cooldown_res = {
+            let mut gate = self.write_cooldown.lock().await;
+            gate.try_acquire_at(now)
+        };
+        if let Err(remaining) = cooldown_res {
+            let retry_after_ms = u64::try_from(remaining.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            self.emit_health(SystemHealthEvent {
+                subsystem: HealthSubsystem::TikTokIngest,
+                severity: HealthSeverity::Warn,
+                code: TIKTOK_WRITE_RATE_LIMITED_CODE.to_owned(),
+                message: format!(
+                    "Outbound TikTok write rate-limited to protect bot account; retry in {retry_after_ms} ms."
+                ),
+            })
+            .await;
+            return Err(ActionError::WriteRateLimited { retry_after_ms });
+        }
+
+        // Guard 3: Token Bucket Rate Limiter (per-class + Global Outbound Cap)
         let class = ActionClass::of(&action);
         loop {
             let wait_opt = {
@@ -418,6 +621,22 @@ impl ActionDispatcher {
         let _ = self.breaker_state_tx.send_replace(state);
         if let Some(alert) = health_opt {
             self.emit_health(alert).await;
+        }
+
+        // Surface 401/403/captcha/WAF/429 blocks honestly as TIKTOK_ACTION_BLOCKED.
+        if let Err(
+            ref err @ (ActionError::SessionInvalidated(_)
+            | ActionError::CaptchaChallenge
+            | ActionError::RateLimited429),
+        ) = result
+        {
+            self.emit_health(SystemHealthEvent {
+                subsystem: HealthSubsystem::TikTokIngest,
+                severity: HealthSeverity::Warn,
+                code: TIKTOK_ACTION_BLOCKED_CODE.to_owned(),
+                message: format!("Outbound TikTok action blocked: {err}"),
+            })
+            .await;
         }
 
         result
@@ -535,5 +754,125 @@ mod tests {
             .dispatch_at(Some("room1"), chat, t0 + Duration::from_secs(3601))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbound_write_cooldown_enforces_default_3500ms_and_clamps_floor_to_2000ms() {
+        let transport = Arc::new(MockActionTransport::always_ok());
+        let (health_tx, mut health_rx) = mpsc::channel(16);
+        let t0 = Instant::now();
+        let dispatcher = ActionDispatcher::with_cooldown_and_components(
+            transport.clone(),
+            DEFAULT_OUTBOUND_WRITE_COOLDOWN,
+            OutboundRateLimiter::new_at(t0),
+            CircuitBreaker::new(),
+            Some(health_tx),
+        );
+
+        let chat = OutboundAction::SendChat {
+            text: "hello".to_owned(),
+            is_mod_priority: true,
+        };
+
+        // First write succeeds immediately.
+        dispatcher
+            .dispatch_at(Some("room1"), chat.clone(), t0)
+            .await
+            .unwrap();
+        assert_eq!(transport.executed_actions().len(), 1);
+
+        // Excess burst at +1000 ms is rejected cleanly with TIKTOK_WRITE_RATE_LIMITED.
+        let err = dispatcher
+            .dispatch_at(Some("room1"), chat.clone(), t0 + Duration::from_millis(1000))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ActionError::WriteRateLimited { retry_after_ms } if retry_after_ms >= 2400
+        ));
+        assert_eq!(transport.executed_actions().len(), 1);
+
+        let health = health_rx.try_recv().unwrap();
+        match health {
+            CoreEvent::SystemHealth(h) => {
+                assert_eq!(h.subsystem, HealthSubsystem::TikTokIngest);
+                assert_eq!(h.severity, HealthSeverity::Warn);
+                assert_eq!(h.code, TIKTOK_WRITE_RATE_LIMITED_CODE);
+            }
+            _ => panic!("expected SystemHealth"),
+        }
+
+        // After 3500 ms, next write succeeds.
+        dispatcher
+            .dispatch_at(Some("room1"), chat.clone(), t0 + Duration::from_millis(3500))
+            .await
+            .unwrap();
+        assert_eq!(transport.executed_actions().len(), 2);
+
+        // Attempting to configure below floor (e.g. 500 ms) is clamped to 2000 ms.
+        let transport_floor = Arc::new(MockActionTransport::always_ok());
+        let floor_dispatcher = ActionDispatcher::with_cooldown_and_components(
+            transport_floor.clone(),
+            Duration::from_millis(500),
+            OutboundRateLimiter::new_at(t0),
+            CircuitBreaker::new(),
+            None,
+        );
+        floor_dispatcher
+            .dispatch_at(Some("room1"), chat.clone(), t0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            floor_dispatcher
+                .dispatch_at(Some("room1"), chat.clone(), t0 + Duration::from_millis(1999))
+                .await,
+            Err(ActionError::WriteRateLimited { .. })
+        ));
+        floor_dispatcher
+            .dispatch_at(Some("room1"), chat, t0 + Duration::from_millis(2000))
+            .await
+            .unwrap();
+        assert_eq!(transport_floor.executed_actions().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_emits_tiktok_action_blocked_on_401_403_and_captcha() {
+        let transport = Arc::new(MockActionTransport::scripted(
+            vec![Err(ActionError::SessionInvalidated(403))],
+            Ok(()),
+        ));
+        let (health_tx, mut health_rx) = mpsc::channel(16);
+        let t0 = Instant::now();
+        let dispatcher = ActionDispatcher::with_components(
+            transport,
+            OutboundRateLimiter::new_at(t0),
+            CircuitBreaker::new(),
+            Some(health_tx),
+        );
+
+        let err = dispatcher
+            .dispatch_at(
+                Some("room1"),
+                OutboundAction::SendChat {
+                    text: "test".to_owned(),
+                    is_mod_priority: true,
+                },
+                t0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, ActionError::SessionInvalidated(403));
+
+        let mut codes = Vec::new();
+        while let Ok(ev) = health_rx.try_recv() {
+            if let CoreEvent::SystemHealth(h) = ev {
+                codes.push((h.subsystem, h.severity, h.code));
+            }
+        }
+        assert!(codes.iter().any(|(sub, sev, code)| {
+            *sub == HealthSubsystem::TikTokIngest
+                && *sev == HealthSeverity::Warn
+                && code == TIKTOK_ACTION_BLOCKED_CODE
+        }));
     }
 }

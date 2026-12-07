@@ -4,8 +4,9 @@
 //!    + direct `webcast/im/fetch` Protobuf -> `wss://` handshake, zero third-party SaaS).
 //! 2. [`EulerStreamProvider`] — Current `TikTokLive` v7 EulerStream contract:
 //!    resolves `room_id` via TikTok's `/api-live/user/room/` JSON API, then calls
-//!    `GET https://api.eulerstream.com/webcast/fetch?client=ttlive-python&room_id={room_id}&unique_id={handle}&platform=web&client_enter=true`
-//!    with optional `x-api-key` header and `x-set-tt-cookie` / `Set-Cookie` forwarding.
+//!    `GET https://api.eulerstream.com/webcast/fetch?client=ttlive-python&room_id={room_id}&platform=web&client_enter=true`
+//!    (sending exclusively `room_id` when resolved, or exclusively `unique_id` when unresolved,
+//!    never both simultaneously) with optional `x-api-key` header and `x-set-tt-cookie` / `Set-Cookie` forwarding.
 //! 3. [`CustomSignerProvider`] — Self-hosted / custom signer URLs supporting both
 //!    binary Protobuf `WebcastResponse` and JSON responses with optional `x-api-key`.
 //! 4. [`MockSignatureProvider`] — Deterministic offline provider for automated tests.
@@ -1123,7 +1124,21 @@ impl SignatureProvider for EulerStreamProvider {
 
         // Step 1: Resolve numeric room_id via TikTok's /api-live/user/room/ JSON API
         // (never calling the nonexistent /webcast/room_info EulerStream route).
-        let (room_id, mut cookies) = self.resolve_room_id(&unique_id).await?;
+        // If room_id cannot be resolved locally (e.g. WAF or transient error), fall back to
+        // sending `unique_id` exclusively to EulerStream. Never send both `room_id` and
+        // `unique_id` simultaneously (EulerStream rejects both with HTTP 422).
+        let (resolved_room_id, mut cookies) = match self.resolve_room_id(&unique_id).await {
+            Ok((room_id, resolved_cookies)) => (Some(room_id), resolved_cookies),
+            Err(SignerError::RoomOffline(handle)) => return Err(SignerError::RoomOffline(handle)),
+            Err(err) => {
+                debug!(
+                    room = %unique_id,
+                    error = %err,
+                    "Local room_id resolution did not succeed; falling back to EulerStream unique_id lookup"
+                );
+                (None, self.seed_cookies())
+            }
+        };
 
         // Step 2: Call EulerStream TikTokLive v7 GET {base}/webcast/fetch
         let mut fetch_url = Url::parse(&format!("{}/webcast/fetch", self.base_url))
@@ -1131,8 +1146,11 @@ impl SignatureProvider for EulerStreamProvider {
         {
             let mut pairs = fetch_url.query_pairs_mut();
             pairs.append_pair("client", "ttlive-python");
-            pairs.append_pair("room_id", &room_id);
-            pairs.append_pair("unique_id", &unique_id);
+            if let Some(ref room_id) = resolved_room_id {
+                pairs.append_pair("room_id", room_id);
+            } else {
+                pairs.append_pair("unique_id", &unique_id);
+            }
             pairs.append_pair("user_agent", DEFAULT_BROWSER_USER_AGENT);
             pairs.append_pair("platform", "web");
             pairs.append_pair("client_enter", "true");
@@ -1167,7 +1185,7 @@ impl SignatureProvider for EulerStreamProvider {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut final_room_id = Some(room_id);
+        let mut final_room_id = resolved_room_id;
         if let Some(header_room_id) = response
             .headers()
             .get("x-room-id")
@@ -2400,7 +2418,10 @@ mod tests {
         );
         assert!(euler_req.contains("client=ttlive-python"));
         assert!(euler_req.contains("room_id=7449876543210987654"));
-        assert!(euler_req.contains("unique_id=tlacuache_"));
+        assert!(
+            !euler_req.contains("unique_id="),
+            "EulerStreamProvider must omit unique_id when room_id is resolved (HTTP 422): {euler_req}"
+        );
         assert!(euler_req.contains("platform=web"));
         assert!(euler_req.contains("client_enter=true"));
         assert!(
@@ -2443,6 +2464,60 @@ mod tests {
 
         assert!(web_req.starts_with("GET /api-live/user/room/?"));
         assert_eq!(err, SignerError::RoomOffline("g4p_".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn eulerstream_provider_sends_only_unique_id_when_room_id_cannot_be_resolved() {
+        let waf_html =
+            br#"<html><body>{"slardarClient":"SlardarWAF"} Please verify captcha</body></html>"#
+                .to_vec();
+        let (web_base, web_server) = spawn_scripted_http_server(vec![
+            ("200 OK", "Content-Type: text/html\r\n", waf_html.clone()),
+            ("200 OK", "Content-Type: text/html\r\n", waf_html),
+        ])
+        .await;
+
+        let mut route_params = BTreeMap::new();
+        route_params.insert("room_id".to_owned(), "7445550001112223334".to_owned());
+        route_params.insert("wrss".to_owned(), "euler_sig_fallback".to_owned());
+
+        let proto = WebcastResponse {
+            messages: Vec::new(),
+            cursor: "cur_euler_fallback".to_owned(),
+            fetch_interval: 1000,
+            now: 1_733_600_000,
+            internal_ext: "ext_euler_fallback".to_owned(),
+            fetch_type: 2,
+            route_params,
+            heartbeat_duration: 10_000,
+            need_ack: false,
+            push_server: "wss://webcast16-ws-c-useast2a.tiktok.com/webcast/im/push/v2/".to_owned(),
+        };
+
+        let (euler_base, euler_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: application/octet-stream\r\nx-room-id: 7445550001112223334\r\n",
+            proto.encode_to_vec(),
+        )
+        .await;
+
+        let provider = EulerStreamProvider::new(euler_base, None).with_tiktok_web_base_url(web_base);
+        let params = provider.sign_room_url("@tlacuache_", None).await.unwrap();
+        let web_reqs = web_server.await.unwrap();
+        let euler_req = euler_server.await.unwrap();
+
+        assert_eq!(web_reqs.len(), 2);
+        assert!(euler_req.starts_with("GET /webcast/fetch?"));
+        assert!(
+            euler_req.contains("unique_id=tlacuache_"),
+            "expected unique_id fallback when room_id unresolved: {euler_req}"
+        );
+        assert!(
+            !euler_req.contains("room_id="),
+            "EulerStreamProvider must never send both room_id and unique_id simultaneously: {euler_req}"
+        );
+        assert_eq!(params.room_id.as_deref(), Some("7445550001112223334"));
     }
 
     #[tokio::test]

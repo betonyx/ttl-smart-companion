@@ -37,9 +37,9 @@ use ttl_storage::{
     default_audio_aliases, load_or_default_toml, write_toml_atomic,
 };
 use ttl_tiktok::{
-    ActionDispatcher, AuthSessionCookies, CustomSignerProvider, DirectLocalProvider,
-    EulerStreamProvider, HttpActionTransport, IngestConfig, IngestSession, PythonBridgeConfig,
-    SignatureProvider,
+    ActionDispatcher, AuthSessionCookies, BridgeOutboundRequest, CustomSignerProvider,
+    DirectLocalProvider, EulerStreamProvider, HybridActionTransport, IngestConfig, IngestSession,
+    PythonBridgeConfig, SignatureProvider,
 };
 use zeroize::Zeroizing;
 
@@ -427,6 +427,24 @@ impl CoreKernel {
         };
         let has_initial_signer_key = initial_signer_api_key.is_some();
 
+        let initial_tiktok_creds =
+            if config.auth_enabled && config.auth_backend == AuthBackend::OsKeyring {
+                OsKeyringStore::default()
+                    .load()
+                    .ok()
+                    .flatten()
+                    .filter(|c| !c.is_empty())
+            } else {
+                None
+            };
+        let initial_auth_mode = if initial_tiktok_creds.is_some() {
+            AuthSessionMode::Authenticated {
+                backend: config.auth_backend,
+            }
+        } else {
+            AuthSessionMode::ReadOnly
+        };
+
         let bus = EventBus::new();
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (auth_tx, auth_rx) = mpsc::channel(AUTH_CHANNEL_CAPACITY);
@@ -435,6 +453,7 @@ impl CoreKernel {
             signer_mode: config.signer_mode,
             signer_url: config.signer_url.clone(),
             has_signer_api_key: has_initial_signer_key,
+            auth_mode: initial_auth_mode,
             automod_mode: config.automod.mode,
             ..CoreStatusSnapshot::default()
         }));
@@ -514,6 +533,8 @@ impl CoreKernel {
             signer_mode: config.signer_mode,
             signer_url: config.signer_url.clone(),
             signer_api_key: initial_signer_api_key,
+            initial_tiktok_creds,
+            initial_auth_backend: config.auth_backend,
             custom_signer,
             ingest_config,
             status,
@@ -592,6 +613,8 @@ struct RouterContext {
     signer_mode: TikTokSignerMode,
     signer_url: String,
     signer_api_key: Option<SignerApiKey>,
+    initial_tiktok_creds: Option<TikTokCredentials>,
+    initial_auth_backend: AuthBackend,
     custom_signer: Option<Arc<dyn SignatureProvider>>,
     ingest_config: IngestConfig,
     status: Arc<RwLock<CoreStatusSnapshot>>,
@@ -629,14 +652,34 @@ async fn run_command_router(
     let mut recorder: Option<SessionRecorder> = None;
     let mut active_replay_cancel: Option<CancellationToken> = None;
     let mut active_ingest_cancel: Option<CancellationToken> = None;
-    let mut active_dispatcher: Option<Arc<ActionDispatcher>> = None;
-    let mut active_tiktok_creds: Option<TikTokCredentials> = None;
+    let bridge_action_tx: Arc<RwLock<Option<mpsc::Sender<BridgeOutboundRequest>>>> =
+        Arc::new(RwLock::new(None));
+    let mut active_tiktok_creds: Option<TikTokCredentials> = ctx.initial_tiktok_creds.take();
     let mut active_obs_cancel: Option<CancellationToken> = None;
     let mut active_obs_cmd_tx: Option<mpsc::Sender<ObsCommand>> = None;
     let mut child_tasks: JoinSet<()> = JoinSet::new();
     let mut bus_rx = ctx.bus.subscribe();
 
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<CoreEvent>(INGEST_EVENT_CHANNEL_CAPACITY);
+    let mut active_dispatcher: Option<Arc<ActionDispatcher>> =
+        active_tiktok_creds.as_ref().map(|creds| {
+            let cookies = AuthSessionCookies::new(
+                creds.session_id.clone(),
+                creds.tt_target_idc.clone(),
+            );
+            let transport = Arc::new(HybridActionTransport::new(
+                cookies,
+                Arc::clone(&bridge_action_tx),
+            ));
+            let dispatcher = Arc::new(ActionDispatcher::new(transport, Some(ingest_tx.clone())));
+            if let Ok(mut guard) = ctx.status.write() {
+                guard.auth_mode = AuthSessionMode::Authenticated {
+                    backend: ctx.initial_auth_backend,
+                };
+                guard.circuit_breaker_state = dispatcher.circuit_breaker_state();
+            }
+            dispatcher
+        });
     let (obs_event_tx, mut obs_event_rx) = mpsc::channel::<ObsClientEvent>(OBS_EVENT_CHANNEL_CAPACITY);
     let (proc_tx, mut proc_rx) = mpsc::channel::<Vec<String>>(4);
     let (state_tx, mut state_rx) = watch::channel(ConnectionState::Disconnected);
@@ -645,6 +688,12 @@ async fn run_command_router(
     let mut active_room_handle = "@creator".to_owned();
     let mut active_room_id: Option<String> = None;
     let mut last_crm_query = ViewerQuery::default();
+    let mut crm_cache_dirty = false;
+    let mut last_crm_cache_sync = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
+    let mut crm_sync_interval = tokio::time::interval(Duration::from_millis(500));
+    crm_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let session_started_at = Utc::now();
 
     // Start External Overlay Host (loopback-only axum HTTP + WS server, SRS 5.4).
@@ -765,6 +814,15 @@ async fn run_command_router(
         tokio::select! {
             () = ctx.cancel.cancelled() => {
                 break;
+            }
+            _ = crm_sync_interval.tick(), if crm_cache_dirty => {
+                if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
+                    && let Ok(mut guard) = ctx.crm_cache.write()
+                {
+                    *guard = rows;
+                }
+                crm_cache_dirty = false;
+                last_crm_cache_sync = Instant::now();
             }
             Some(process_names) = proc_rx.recv() => {
                 let now = Instant::now();
@@ -921,7 +979,10 @@ async fn run_command_router(
                             creds.tt_target_idc.clone(),
                         );
                         active_tiktok_creds = Some(creds);
-                        let transport = Arc::new(HttpActionTransport::new(cookies));
+                        let transport = Arc::new(HybridActionTransport::new(
+                            cookies,
+                            Arc::clone(&bridge_action_tx),
+                        ));
                         let dispatcher = Arc::new(ActionDispatcher::new(
                             transport,
                             Some(ingest_tx.clone()),
@@ -972,6 +1033,7 @@ async fn run_command_router(
                 sync_breaker_snapshot(&active_dispatcher, &ctx.status);
 
                 // Stage 2: CRM Enrichment
+                let is_crm_event = is_crm_mutating_event(&raw_live_event);
                 let enriched = enrich_event_with_crm(
                     &ctx.storage,
                     ctx.bus.session_id(),
@@ -981,6 +1043,19 @@ async fn run_command_router(
                     raw_live_event,
                 )
                 .await;
+                if is_crm_event {
+                    if last_crm_cache_sync.elapsed() >= Duration::from_millis(250) {
+                        if let Ok(rows) = ctx.storage.query_viewers(last_crm_query.clone()).await
+                            && let Ok(mut guard) = ctx.crm_cache.write()
+                        {
+                            *guard = rows;
+                        }
+                        crm_cache_dirty = false;
+                        last_crm_cache_sync = Instant::now();
+                    } else {
+                        crm_cache_dirty = true;
+                    }
+                }
 
                 // Stages 3-5: AutoMod Anti-Spam, Mod Reply Commands, Custom Commands
                 let processed = {
@@ -1082,6 +1157,11 @@ async fn run_command_router(
                                     .map(TikTokCredentials::to_combined_zeroizing),
                                 api_key,
                             };
+                            let (b_tx, b_rx) = mpsc::channel::<BridgeOutboundRequest>(32);
+                            if let Ok(mut guard) = bridge_action_tx.write() {
+                                *guard = Some(b_tx);
+                            }
+                            let bridge_slot = Arc::clone(&bridge_action_tx);
                             if let Some(dispatcher) = &active_dispatcher {
                                 let session = IngestSession::new_authenticated(
                                     ctx.ingest_config.clone(),
@@ -1089,16 +1169,23 @@ async fn run_command_router(
                                 );
                                 child_tasks.spawn(async move {
                                     session
-                                        .run_python_bridge(
+                                        .run_python_bridge_with_actions(
                                             room_handle,
                                             bridge_config,
                                             ev_tx,
                                             st_tx,
+                                            b_rx,
                                             ingest_cancel,
                                         )
                                         .await;
+                                    if let Ok(mut guard) = bridge_slot.write() {
+                                        *guard = None;
+                                    }
                                 });
                             } else {
+                                if let Ok(mut guard) = bridge_action_tx.write() {
+                                    *guard = None;
+                                }
                                 let session = IngestSession::new_read_only(ctx.ingest_config.clone());
                                 child_tasks.spawn(async move {
                                     session
@@ -1113,6 +1200,9 @@ async fn run_command_router(
                                 });
                             }
                         } else {
+                            if let Ok(mut guard) = bridge_action_tx.write() {
+                                *guard = None;
+                            }
                             let signer: Arc<dyn SignatureProvider> = ctx
                                 .custom_signer
                                 .clone()
@@ -1164,6 +1254,9 @@ async fn run_command_router(
                     CoreCommand::DisconnectTikTok => {
                         if let Some(prev) = active_ingest_cancel.take() {
                             prev.cancel();
+                        }
+                        if let Ok(mut guard) = bridge_action_tx.write() {
+                            *guard = None;
                         }
                         active_room_id = None;
                         let _ = state_tx.send(ConnectionState::Disconnected);
@@ -1237,6 +1330,7 @@ async fn run_command_router(
                     }
                     CoreCommand::EmitSynthetic { kind } => {
                         for payload in emitter.generate(kind) {
+                            let is_crm_event = is_crm_mutating_event(&payload);
                             let enriched = enrich_event_with_crm(
                                 &ctx.storage,
                                 ctx.bus.session_id(),
@@ -1246,6 +1340,9 @@ async fn run_command_router(
                                 payload,
                             )
                             .await;
+                            if is_crm_event {
+                                crm_cache_dirty = true;
+                            }
                             let processed = {
                                 let mut mod_ctx = PipelineModContext {
                                     automod: &mut automod,
@@ -1793,6 +1890,18 @@ async fn run_command_router(
     while child_tasks.join_next().await.is_some() {}
 }
 
+fn is_crm_mutating_event(event: &CoreEvent) -> bool {
+    matches!(
+        event,
+        CoreEvent::Chat(_)
+            | CoreEvent::Gift(_)
+            | CoreEvent::Follow(_)
+            | CoreEvent::LikeBatch(_)
+            | CoreEvent::Join(_)
+            | CoreEvent::Share(_)
+    )
+}
+
 fn sync_breaker_snapshot(
     dispatcher: &Option<Arc<ActionDispatcher>>,
     status: &Arc<RwLock<CoreStatusSnapshot>>,
@@ -2087,9 +2196,13 @@ mod tests {
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].status, ModerationStatus::Failed);
 
-        // 2. Activate Authenticated Mode with MockActionTransport.
+        // 2. Activate Authenticated Mode with MockActionTransport (using minimum 2000ms floor).
         let transport = Arc::new(MockActionTransport::always_ok());
-        let dispatcher = Arc::new(ActionDispatcher::new(transport.clone(), None));
+        let dispatcher = Arc::new(ActionDispatcher::with_write_cooldown(
+            transport.clone(),
+            Duration::from_millis(2000),
+            None,
+        ));
         handle
             .activate_authenticated_with_dispatcher(AuthBackend::OsKeyring, dispatcher)
             .await
@@ -2116,6 +2229,9 @@ mod tests {
             .find(|a| a.status == ModerationStatus::Applied)
             .expect("authenticated mute should be Applied");
         let applied_id = applied_entry.audit_id;
+
+        // Wait past the 2000ms outbound write safety cooldown before dispatching UnmuteUser.
+        tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
 
         // 4. Undo moderation action -> marks audit undone and dispatches UnmuteUser.
         handle
@@ -2256,6 +2372,81 @@ mod tests {
             "expected TIKTOK_SIGNER_HTTP_ERROR health event with HTTP 404"
         );
 
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn python_bridge_ndjson_comment_and_gift_populate_sqlite_crm_and_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let paths = DataPaths::from_root(dir.path());
+        let script_path = paths.python_bridge_script();
+        std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script_path,
+            r#"import json, sys, time
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+emit({"type": "status", "connected": True, "room_id": "744999111222", "text": "Connected to @demo"})
+emit({"type": "comment", "user_id": "bridge_alice", "numeric_id": "9001001", "nickname": "Bridge Alice", "text": "Hola desde PythonBridge!", "msg_id": "m_bridge_1"})
+emit({"type": "gift", "user_id": "bridge_alice", "numeric_id": "9001001", "nickname": "Bridge Alice", "gift": "Rose", "gift_id": "5655", "coins": 5, "repeat_count": 3, "repeat_end": True, "msg_id": "m_bridge_2"})
+time.sleep(10)
+"#,
+        )
+        .unwrap();
+
+        let kernel = CoreKernel::start(paths, StorageOpenOptions::default()).unwrap();
+        let handle = kernel.handle();
+
+        handle
+            .send_command(CoreCommand::UpdateSignerSettings {
+                mode: TikTokSignerMode::PythonBridge,
+                signer_url: String::new(),
+            })
+            .await
+            .unwrap();
+        handle
+            .send_command(CoreCommand::ConnectTikTok {
+                room_handle: "@demo".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        // Poll crm_cached_viewers() until both comment (1 msg) and gift (15 coins) are synced.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut found = None;
+        while tokio::time::Instant::now() < deadline {
+            let cached = handle.crm_cached_viewers();
+            if let Some(v) = cached
+                .into_iter()
+                .find(|v| v.user_id.as_str() == "9001001" && v.total_coins_gifted == 15)
+            {
+                found = Some(v);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        let viewer = found.expect("PythonBridge comment + gift should upsert viewer into CRM cache");
+        assert_eq!(viewer.username, "bridge_alice");
+        assert_eq!(viewer.display_name, "Bridge Alice");
+        assert_eq!(viewer.message_count, 1);
+        assert_eq!(viewer.total_coins_gifted, 15);
+
+        // Verify persisted SQLite row matches the snapshot.
+        let queried = handle.query_viewers(ViewerQuery::default()).await.unwrap();
+        let db_viewer = queried
+            .iter()
+            .find(|v| v.user_id.as_str() == "9001001")
+            .expect("viewer must be persisted in SQLite CRM");
+        assert_eq!(db_viewer.username, "bridge_alice");
+        assert_eq!(db_viewer.message_count, 1);
+        assert_eq!(db_viewer.total_coins_gifted, 15);
+
+        handle
+            .send_command(CoreCommand::DisconnectTikTok)
+            .await
+            .unwrap();
         kernel.shutdown().await;
     }
 }

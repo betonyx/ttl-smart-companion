@@ -120,6 +120,12 @@ pub enum ActionError {
     /// Outbound HTTP request timed out.
     #[error("TikTok outbound request timed out")]
     Timeout,
+    /// Hard outbound write cooldown rejected an excess burst (`TIKTOK_WRITE_RATE_LIMITED`).
+    #[error("outbound write rate-limited; retry after {retry_after_ms} ms")]
+    WriteRateLimited {
+        /// Milliseconds remaining until the next write slot opens.
+        retry_after_ms: u64,
+    },
     /// Local rate-limiter queue dropped or rejected the action.
     #[error("outbound action dropped by rate limiter: {0}")]
     Dropped(String),

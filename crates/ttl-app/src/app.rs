@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::{Color32, FontId, RichText, ScrollArea, Ui};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
@@ -95,6 +96,7 @@ pub struct TtlApp {
     crm_notes_loaded_for: Option<ViewerId>,
     crm_notes_draft: String,
     crm_new_tag_draft: String,
+    last_crm_auto_refresh: Instant,
     // M3 Settings & Auth UI state (sensitive drafts zeroized after save/close)
     show_settings_window: bool,
     auth_backend_draft: AuthBackend,
@@ -186,6 +188,9 @@ impl TtlApp {
             crm_notes_loaded_for: None,
             crm_notes_draft: String::new(),
             crm_new_tag_draft: String::new(),
+            last_crm_auto_refresh: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             show_settings_window: false,
             auth_backend_draft,
             auth_session_id_draft: String::new(),
@@ -712,10 +717,18 @@ impl TtlApp {
                         )
                         .clicked()
                     {
-                        let creds = TikTokCredentials::new(
-                            self.auth_session_id_draft.clone(),
-                            self.auth_target_idc_draft.clone(),
-                        );
+                        let raw_sid = self.auth_session_id_draft.trim();
+                        let raw_idc = self.auth_target_idc_draft.trim();
+                        let (parsed_sid, parsed_idc) =
+                            if raw_idc.is_empty() && raw_sid.contains('|') {
+                                let mut parts = raw_sid.splitn(2, '|');
+                                let s = parts.next().unwrap_or_default().trim().to_owned();
+                                let i = parts.next().unwrap_or_default().trim().to_owned();
+                                (s, i)
+                            } else {
+                                (raw_sid.to_owned(), raw_idc.to_owned())
+                            };
+                        let creds = TikTokCredentials::new(parsed_sid, parsed_idc);
                         let save_res = match self.auth_backend_draft {
                             AuthBackend::OsKeyring => OsKeyringStore::default().save(&creds),
                             AuthBackend::EncryptedVault => {
@@ -787,6 +800,11 @@ impl TtlApp {
                             Some(self.i18n.t("toolbar.auth.read_only").to_owned());
                     }
                 });
+
+                if let Some(toast) = &self.status_toast {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(toast).small().color(theme::ACCENT_INFO));
+                }
             });
 
         if !open {
@@ -802,6 +820,7 @@ impl TtlApp {
         egui::TopBottomPanel::top("ttl_top_toolbar")
             .exact_height(40.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new(self.i18n.t("app.title"))
@@ -815,7 +834,7 @@ impl TtlApp {
                     let placeholder = self.i18n.t("toolbar.room_placeholder").to_owned();
                     let handle_edit = ui.add(
                         egui::TextEdit::singleline(&mut self.room_handle_input)
-                            .desired_width(126.0)
+                            .desired_width(112.0)
                             .hint_text(placeholder),
                     );
                     let enter_connect =
@@ -878,19 +897,29 @@ impl TtlApp {
                             .color(badge_color),
                     );
 
-                    // Auth Mode Indicator (READ-ONLY vs AUTHENTICATED)
-                    let (auth_key, auth_color) = if status.auth_mode.is_authenticated() {
-                        ("toolbar.auth.authenticated", theme::ACCENT_SUCCESS)
-                    } else {
-                        ("toolbar.auth.read_only", theme::TEXT_MUTED)
-                    };
+                    // Compact Auth Mode Badge ([READ-ONLY] vs [BOT-AUTH]) with hover tooltip
+                    let (auth_key, auth_color, auth_tip_key) =
+                        if status.auth_mode.is_authenticated() {
+                            (
+                                "toolbar.auth.authenticated",
+                                theme::ACCENT_SUCCESS,
+                                "toolbar.auth.tooltip_bot_auth",
+                            )
+                        } else {
+                            (
+                                "toolbar.auth.read_only",
+                                theme::TEXT_MUTED,
+                                "toolbar.auth.tooltip_readonly",
+                            )
+                        };
                     ui.label(
                         RichText::new(format!("[{}]", self.i18n.t(auth_key)))
                             .monospace()
                             .small()
                             .strong()
                             .color(auth_color),
-                    );
+                    )
+                    .on_hover_text(self.i18n.t(auth_tip_key));
 
                     // Circuit Breaker Alert Pill when Open
                     if status.circuit_breaker_state.is_open() {
@@ -903,14 +932,16 @@ impl TtlApp {
                         );
                     }
 
-                    // StorageMode pill (only highlight if degraded, subtle when healthy)
+                    // Compact StorageMode pill when degraded (full text in hover tooltip)
                     if storage_mode == StorageMode::ReadOnlyDegraded {
                         ui.label(
-                            RichText::new(self.i18n.t("health.mode.read_only"))
+                            RichText::new(format!("[{}]", self.i18n.t("toolbar.storage.ro_badge")))
+                                .monospace()
                                 .small()
                                 .strong()
                                 .color(theme::ACCENT_WARN),
-                        );
+                        )
+                        .on_hover_text(self.i18n.t("health.degraded_banner"));
                     }
 
                     ui.separator();
@@ -939,7 +970,7 @@ impl TtlApp {
                     let mut selected_profile = profile_snap.active_profile_id.clone();
                     let prev_profile = selected_profile.clone();
                     egui::ComboBox::from_id_salt("toolbar_profile_selector")
-                        .width(142.0)
+                        .width(122.0)
                         .selected_text(active_profile_name)
                         .show_ui(ui, |ui| {
                             for prof in &profile_snap.available_profiles {
@@ -1019,24 +1050,23 @@ impl TtlApp {
                         self.show_settings_window = !self.show_settings_window;
                     }
 
-                    if let Some(toast) = &self.status_toast {
-                        ui.label(RichText::new(toast).small().color(theme::ACCENT_INFO));
-                    }
-
-                    // Right-aligned live language switcher
+                    // Right-aligned live language switcher & compact status notice badge
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let locales = self.i18n.available_locales();
                         let mut selected = self.i18n.active_locale().to_owned();
                         let prev = selected.clone();
+                        let lang_tip = self.i18n.t("toolbar.language").to_owned();
 
                         egui::ComboBox::from_id_salt("locale_selector")
-                            .width(84.0)
+                            .width(78.0)
                             .selected_text(&selected)
                             .show_ui(ui, |ui| {
                                 for locale in &locales {
                                     ui.selectable_value(&mut selected, locale.clone(), locale);
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text(lang_tip);
 
                         if selected != prev {
                             self.i18n.set_locale(selected.clone());
@@ -1044,11 +1074,14 @@ impl TtlApp {
                             self.persist_config_if_writable();
                         }
 
-                        ui.label(
-                            RichText::new(self.i18n.t("toolbar.language"))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        );
+                        if let Some(toast) = self.status_toast.clone()
+                            && ui
+                                .small_button(RichText::new("[i]").monospace().color(theme::ACCENT_INFO))
+                                .on_hover_text(toast)
+                                .clicked()
+                        {
+                            self.status_toast = None;
+                        }
                     });
                 });
             });
@@ -1057,6 +1090,25 @@ impl TtlApp {
 
 impl eframe::App for TtlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Auto-refresh Viewer CRM list on a throttled cadence whenever live/synthetic viewer events arrive.
+        let should_auto_refresh_crm = if let Ok(mut guard) = self.shared.lock() {
+            if guard.crm_dirty
+                && !guard.crm_loading
+                && self.last_crm_auto_refresh.elapsed() >= Duration::from_millis(1200)
+            {
+                guard.crm_dirty = false;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_auto_refresh_crm {
+            self.last_crm_auto_refresh = Instant::now();
+            self.trigger_crm_refresh(ctx);
+        }
+
         // Sync notes draft whenever an async ViewerProfile finishes loading for the selected viewer.
         if let Ok(guard) = self.shared.lock()
             && let Some(profile) = &guard.selected_viewer_profile
@@ -1389,12 +1441,16 @@ impl TtlTabViewer<'_> {
 
         ui.separator();
 
-        // Outbound Chat Reply Box (disabled with tooltip in Read-Only or Open Circuit Breaker)
+        // Outbound Chat Reply Box (enabled when connected + authenticated + breaker closed)
         let status = self.core.status_snapshot();
-        let can_send_chat =
-            status.auth_mode.is_authenticated() && !status.circuit_breaker_state.is_open();
+        let is_connected = matches!(status.connection_state, ConnectionState::Connected { .. });
+        let can_send_chat = is_connected
+            && status.auth_mode.is_authenticated()
+            && !status.circuit_breaker_state.is_open();
         let disabled_tooltip = if !status.auth_mode.is_authenticated() {
             Some(self.i18n.t("chat.send_disabled_readonly").to_owned())
+        } else if !is_connected {
+            Some(self.i18n.t("chat.send_disabled_disconnected").to_owned())
         } else if status.circuit_breaker_state.is_open() {
             Some(self.i18n.t("chat.send_disabled_breaker").to_owned())
         } else {

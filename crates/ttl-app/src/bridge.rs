@@ -86,6 +86,9 @@ pub struct UiSharedState {
     pub selected_viewer_profile: Option<ViewerProfile>,
     /// Whether an async CRM query is currently in flight.
     pub crm_loading: bool,
+    /// Set to `true` whenever a live/synthetic viewer event arrives so the UI
+    /// automatically refreshes the Viewer CRM list on a throttled cadence.
+    pub crm_dirty: bool,
     /// Recent moderation audit entries for `core.mod_audit`.
     pub mod_audit_entries: Vec<ModerationAuditEntry>,
     /// Locally whitelisted moderators loaded from SQLite.
@@ -104,6 +107,18 @@ impl UiSharedState {
     /// Pushes one event envelope into the bounded ring buffers and social trackers.
     pub fn push_envelope(&mut self, envelope: Arc<EventEnvelope>) {
         self.total_events_received += 1;
+
+        if matches!(
+            &envelope.payload,
+            CoreEvent::Chat(_)
+                | CoreEvent::Gift(_)
+                | CoreEvent::Follow(_)
+                | CoreEvent::LikeBatch(_)
+                | CoreEvent::Join(_)
+                | CoreEvent::Share(_)
+        ) {
+            self.crm_dirty = true;
+        }
 
         match &envelope.payload {
             CoreEvent::Gift(gift) => {

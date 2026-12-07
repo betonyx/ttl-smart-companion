@@ -18,8 +18,9 @@ pub mod session;
 pub mod signer;
 
 pub use actions::{
-    ActionDispatcher, ActionTransport, AuthSessionCookies, HttpActionTransport,
-    MockActionTransport,
+    ActionDispatcher, ActionTransport, AuthSessionCookies, DEFAULT_OUTBOUND_WRITE_COOLDOWN,
+    HttpActionTransport, HybridActionTransport, MIN_OUTBOUND_WRITE_COOLDOWN, MockActionTransport,
+    TIKTOK_ACTION_BLOCKED_CODE, TIKTOK_WRITE_RATE_LIMITED_CODE,
 };
 pub use backoff::{
     DEFAULT_HEALTHY_RESET, DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, ExponentialBackoff,
@@ -38,9 +39,10 @@ pub use proto::{
     WebcastSocialMessage, WebcastUser, build_heartbeat_frame, decode_push_frame,
 };
 pub use python_bridge::{
-    BridgeParseError, ENV_BRIDGE_API_KEY, ENV_BRIDGE_SESSION_ID, ENV_BRIDGE_USERNAME,
-    MAX_BRIDGE_LINE_BYTES, PYTHON_BRIDGE_MISSING_DEPS_CODE, ParsedBridgeLine, PythonBridgeConfig,
-    parse_bridge_ndjson_line, run_python_bridge_loop, translate_bridge_line_to_envelope,
+    BridgeOutboundRequest, BridgeParseError, ENV_BRIDGE_API_KEY, ENV_BRIDGE_SESSION_ID,
+    ENV_BRIDGE_USERNAME, MAX_BRIDGE_LINE_BYTES, PYTHON_BRIDGE_MISSING_DEPS_CODE, ParsedBridgeLine,
+    PythonBridgeConfig, parse_bridge_ndjson_line, run_python_bridge_loop,
+    run_python_bridge_loop_with_actions, translate_bridge_line_to_envelope,
 };
 pub use rate_limiter::{ActionClass, EnqueueOutcome, OutboundRateLimiter};
 pub use session::{Authenticated, IngestConfig, IngestSession, ReadOnly};

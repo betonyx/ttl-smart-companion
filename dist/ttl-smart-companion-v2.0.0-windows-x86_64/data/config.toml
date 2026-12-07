@@ -1,7 +1,7 @@
 locale = "en-US"
 active_layout = "desktop_moderation"
 overlay_port = 17845
-signer_mode = "euler_stream"
+signer_mode = "python_bridge"
 signer_url = "https://api.eulerstream.com"
 last_room_handle = "@alexisvalmed"
 custom_commands = []
