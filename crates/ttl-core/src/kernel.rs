@@ -28,16 +28,17 @@ use ttl_protocol::{
     ModerationActorType, ModerationAuditEntry, ModerationStatus, ObsCommand, ObsConnectionState,
     ObsStateSnapshot, OutboundAction, OverlayHealthResponse, OverlaySessionSource,
     ProfileStateSnapshot, RegisteredLocaleCatalog, RuleAction, RuleExecutionRecord, RulesFile,
-    StorageMode, SystemHealthEvent, TagSource, ViewerId, ViewerProfile, ViewerQuery, ViewerSummary,
+    StorageMode, SystemHealthEvent, TagSource, TikTokSignerMode, ViewerId, ViewerProfile,
+    ViewerQuery, ViewerSummary,
 };
 use ttl_storage::{
-    AppConfig, DataPaths, ObsPassword, OsBindings, OsKeyringStore, StorageDiagnostics,
-    StorageHandle, StorageOpenOptions, TikTokCredentials, default_app_aliases,
+    AppConfig, DataPaths, ObsPassword, OsBindings, OsKeyringStore, SignerApiKey,
+    StorageDiagnostics, StorageHandle, StorageOpenOptions, TikTokCredentials, default_app_aliases,
     default_audio_aliases, load_or_default_toml, write_toml_atomic,
 };
 use ttl_tiktok::{
-    ActionDispatcher, AuthSessionCookies, HttpActionTransport, HttpSignatureProvider, IngestConfig,
-    IngestSession, SignatureProvider,
+    ActionDispatcher, AuthSessionCookies, CustomSignerProvider, DirectLocalProvider,
+    EulerStreamProvider, HttpActionTransport, IngestConfig, IngestSession, SignatureProvider,
 };
 use zeroize::Zeroizing;
 
@@ -73,8 +74,12 @@ pub struct CoreStatusSnapshot {
     pub active_room_handle: Option<String>,
     /// Platform room ID of the connected session when available.
     pub active_room_id: Option<String>,
+    /// Currently configured TikTok signature/connection provider mode.
+    pub signer_mode: TikTokSignerMode,
     /// Currently configured HTTP signer endpoint URL.
     pub signer_url: String,
+    /// Whether an external signer API key is currently loaded in memory (raw key never exposed).
+    pub has_signer_api_key: bool,
     /// Active `.jsonl` recording path if recording is currently running.
     pub recording_path: Option<PathBuf>,
     /// Number of events written to the active recording.
@@ -105,6 +110,7 @@ enum AuthActivationRequest {
         port: u16,
         password: Option<ObsPassword>,
     },
+    SetSignerApiKey(Option<SignerApiKey>),
 }
 
 /// Cheaply cloneable handle used by `ttl-app` or CLI tools to interact with `ttl-core`.
@@ -201,6 +207,14 @@ impl CoreHandle {
                 port,
                 password,
             })
+            .map_err(|_| CoreError::CommandChannelClosed)
+    }
+
+    /// Updates or clears the in-memory external TikTok signer API key over the private
+    /// non-logged credential channel (`R.02`, never serialized into `CoreCommand` or `.jsonl`).
+    pub fn try_set_signer_api_key(&self, api_key: Option<SignerApiKey>) -> CoreResult<()> {
+        self.auth_tx
+            .try_send(AuthActivationRequest::SetSignerApiKey(api_key))
             .map_err(|_| CoreError::CommandChannelClosed)
     }
 
@@ -401,12 +415,25 @@ impl CoreKernel {
             }
         }
 
+        let initial_signer_api_key = if config.auth_backend == AuthBackend::OsKeyring {
+            OsKeyringStore::default()
+                .load_signer_api_key()
+                .ok()
+                .flatten()
+                .filter(|k| !k.is_empty())
+        } else {
+            None
+        };
+        let has_initial_signer_key = initial_signer_api_key.is_some();
+
         let bus = EventBus::new();
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (auth_tx, auth_rx) = mpsc::channel(AUTH_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
         let status = Arc::new(RwLock::new(CoreStatusSnapshot {
+            signer_mode: config.signer_mode,
             signer_url: config.signer_url.clone(),
+            has_signer_api_key: has_initial_signer_key,
             automod_mode: config.automod.mode,
             ..CoreStatusSnapshot::default()
         }));
@@ -483,7 +510,9 @@ impl CoreKernel {
             auto_tags: config.crm_auto_tags.clone(),
             automod_config: config.automod.clone(),
             custom_commands: config.custom_commands.clone(),
+            signer_mode: config.signer_mode,
             signer_url: config.signer_url.clone(),
+            signer_api_key: initial_signer_api_key,
             custom_signer,
             ingest_config,
             status,
@@ -559,7 +588,9 @@ struct RouterContext {
     auto_tags: CrmAutoTagConfig,
     automod_config: AutoModConfig,
     custom_commands: Vec<CustomCommandConfig>,
+    signer_mode: TikTokSignerMode,
     signer_url: String,
+    signer_api_key: Option<SignerApiKey>,
     custom_signer: Option<Arc<dyn SignatureProvider>>,
     ingest_config: IngestConfig,
     status: Arc<RwLock<CoreStatusSnapshot>>,
@@ -598,6 +629,7 @@ async fn run_command_router(
     let mut active_replay_cancel: Option<CancellationToken> = None;
     let mut active_ingest_cancel: Option<CancellationToken> = None;
     let mut active_dispatcher: Option<Arc<ActionDispatcher>> = None;
+    let mut active_tiktok_creds: Option<TikTokCredentials> = None;
     let mut active_obs_cancel: Option<CancellationToken> = None;
     let mut active_obs_cmd_tx: Option<mpsc::Sender<ObsCommand>> = None;
     let mut child_tasks: JoinSet<()> = JoinSet::new();
@@ -874,11 +906,20 @@ async fn run_command_router(
                             ObsClient::run(cfg, cmd_rx, snap, ev_tx, obs_cancel).await;
                         });
                     }
+                    AuthActivationRequest::SetSignerApiKey(api_key) => {
+                        let cleaned = api_key.filter(|k| !k.is_empty());
+                        let has_key = cleaned.is_some();
+                        ctx.signer_api_key = cleaned;
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.has_signer_api_key = has_key;
+                        }
+                    }
                     AuthActivationRequest::WithCredentials { backend, creds } => {
                         let cookies = AuthSessionCookies::new(
                             creds.session_id.clone(),
                             creds.tt_target_idc.clone(),
                         );
+                        active_tiktok_creds = Some(creds);
                         let transport = Arc::new(HttpActionTransport::new(cookies));
                         let dispatcher = Arc::new(ActionDispatcher::new(
                             transport,
@@ -1022,7 +1063,36 @@ async fn run_command_router(
                         let signer: Arc<dyn SignatureProvider> = ctx
                             .custom_signer
                             .clone()
-                            .unwrap_or_else(|| Arc::new(HttpSignatureProvider::new(ctx.signer_url.clone(), None)));
+                            .unwrap_or_else(|| {
+                                let api_key = ctx
+                                    .signer_api_key
+                                    .as_ref()
+                                    .filter(|k| !k.is_empty())
+                                    .map(|k| Zeroizing::new(k.as_str().to_owned()));
+                                match ctx.signer_mode {
+                                    TikTokSignerMode::DirectLocal => {
+                                        let cookies = active_tiktok_creds.as_ref().map(|c| {
+                                            AuthSessionCookies::new(
+                                                c.session_id.clone(),
+                                                c.tt_target_idc.clone(),
+                                            )
+                                        });
+                                        Arc::new(DirectLocalProvider::new(cookies))
+                                    }
+                                    TikTokSignerMode::EulerStream => {
+                                        Arc::new(EulerStreamProvider::new(
+                                            ctx.signer_url.clone(),
+                                            api_key,
+                                        ))
+                                    }
+                                    TikTokSignerMode::CustomSigner => {
+                                        Arc::new(CustomSignerProvider::new(
+                                            ctx.signer_url.clone(),
+                                            api_key,
+                                        ))
+                                    }
+                                }
+                            });
                         let ev_tx = ingest_tx.clone();
                         let st_tx = state_tx.clone();
                         if let Some(dispatcher) = &active_dispatcher {
@@ -1054,6 +1124,14 @@ async fn run_command_router(
                     CoreCommand::UpdateSignerUrl { signer_url } => {
                         ctx.signer_url = signer_url.clone();
                         if let Ok(mut guard) = ctx.status.write() {
+                            guard.signer_url = signer_url;
+                        }
+                    }
+                    CoreCommand::UpdateSignerSettings { mode, signer_url } => {
+                        ctx.signer_mode = mode;
+                        ctx.signer_url = signer_url.clone();
+                        if let Ok(mut guard) = ctx.status.write() {
+                            guard.signer_mode = mode;
                             guard.signer_url = signer_url;
                         }
                     }
@@ -1449,6 +1527,7 @@ async fn run_command_router(
                     }
                     CoreCommand::DisableAuthenticatedSession => {
                         active_dispatcher = None;
+                        active_tiktok_creds = None;
                         if let Ok(mut guard) = ctx.status.write() {
                             guard.auth_mode = AuthSessionMode::ReadOnly;
                             guard.circuit_breaker_state = CircuitBreakerState::Closed;

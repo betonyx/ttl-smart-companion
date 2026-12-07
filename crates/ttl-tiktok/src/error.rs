@@ -20,6 +20,17 @@ pub enum SignerError {
     /// Transient timeout, network error, or HTTP 5xx response (retryable).
     #[error("transient signer failure: {0}")]
     Transient(String),
+    /// Direct local TikTok connection was blocked by WAF, captcha, or HTTP 403/429.
+    #[error(
+        "TikTok blocked direct local connection (HTTP {status}): {reason}. \
+         Sign in with a local sessionid in Settings, switch to EulerStream API, or use a custom signer."
+    )]
+    DirectBlocked {
+        /// HTTP status code returned by TikTok (or 200 when WAF HTML/empty payload was returned).
+        status: u16,
+        /// Human-readable reason describing the block or challenge.
+        reason: String,
+    },
     /// Signer returned an unexpected non-2xx HTTP status (never masked as `RoomOffline`).
     #[error("signer HTTP {status} from {endpoint}: {snippet}")]
     HttpError {
@@ -51,6 +62,7 @@ impl SignerError {
             Self::AuthFailed(_) => "TIKTOK_SIGNER_AUTH_FAILED",
             Self::InvalidEndpoint(_) => "TIKTOK_SIGNER_INVALID_ENDPOINT",
             Self::Transient(_) => "TIKTOK_SIGNER_TRANSIENT",
+            Self::DirectBlocked { .. } => "TIKTOK_DIRECT_BLOCKED",
             Self::HttpError { .. } => "TIKTOK_SIGNER_HTTP_ERROR",
             Self::MalformedResponse(_) => "TIKTOK_SIGNER_MALFORMED",
         }

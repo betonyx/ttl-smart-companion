@@ -196,4 +196,40 @@ mod tests {
             "keys present in es-MX.json but missing in en-US.json: {missing_in_en:?}"
         );
     }
+
+    #[test]
+    fn all_five_locale_catalogs_have_exact_key_parity() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let en: HashMap<String, String> = serde_json::from_str(EN_US_JSON).unwrap();
+        let en_keys: BTreeSet<&String> = en.keys().collect();
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let addon_locales = manifest_dir.join("../../addons/ja-zh-locales/locales");
+
+        for (name, path) in [
+            ("es-MX", manifest_dir.join("locales/es-MX.json")),
+            ("ja-JP", addon_locales.join("ja-JP.json")),
+            ("zh-CN", addon_locales.join("zh-CN.json")),
+            ("zh-TW", addon_locales.join("zh-TW.json")),
+        ] {
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("failed to read {name} at {}: {err}", path.display()));
+            let catalog: HashMap<String, String> = serde_json::from_str(&raw)
+                .unwrap_or_else(|err| panic!("invalid JSON in {name}: {err}"));
+            let keys: BTreeSet<&String> = catalog.keys().collect();
+
+            let missing: Vec<&&String> = en_keys.difference(&keys).collect();
+            let extra: Vec<&&String> = keys.difference(&en_keys).collect();
+            assert!(
+                missing.is_empty(),
+                "keys in en-US.json missing from {name}: {missing:?}"
+            );
+            assert!(
+                extra.is_empty(),
+                "extra keys in {name} not present in en-US.json: {extra:?}"
+            );
+        }
+    }
 }

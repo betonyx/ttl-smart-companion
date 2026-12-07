@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy};
+pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy, TikTokSignerMode};
 use ttl_protocol::{
     AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET, AuthBackend,
     AutoModConfig, ContextProfileConfig, CrmAutoTagConfig, CustomCommandConfig, DEFAULT_OBS_HOST,
@@ -17,14 +17,14 @@ use ttl_protocol::{
 
 use crate::error::{StorageError, StorageResult};
 
-/// Default community signer endpoint URL for TikTok Live WebSocket URL signing.
-pub const DEFAULT_SIGNER_URL: &str = "https://tiktok.eulerstream.com/webcast/fetch";
+/// Default EulerStream API base URL for TikTok Live WebSocket URL signing.
+pub const DEFAULT_SIGNER_URL: &str = "https://api.eulerstream.com";
 
 /// Portable application configuration stored at `./data/config.toml`.
 ///
 /// Contains only OS-agnostic, non-sensitive settings safe to share across Windows and Linux.
-/// Session credentials (`sessionid`, `tt-target-idc`) and the OBS WebSocket password are
-/// NEVER stored here (`R.02`).
+/// Session credentials (`sessionid`, `tt-target-idc`), the signer API key, and the OBS WebSocket
+/// password are NEVER stored here (`R.02`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -34,7 +34,9 @@ pub struct AppConfig {
     pub active_layout: String,
     /// Loopback port reserved for the External Overlay Host (M5).
     pub overlay_port: u16,
-    /// Configurable HTTP signer endpoint URL (e.g. EulerStream or self-hosted signer).
+    /// TikTok Live connection / signature provider mode (`direct_local` default).
+    pub signer_mode: TikTokSignerMode,
+    /// Configurable HTTP signer endpoint URL (EulerStream API base or self-hosted signer).
     pub signer_url: String,
     /// Last entered TikTok Live room `@handle`.
     pub last_room_handle: String,
@@ -72,6 +74,7 @@ impl Default for AppConfig {
             locale: "en-US".to_owned(),
             active_layout: "desktop_moderation".to_owned(),
             overlay_port: 17845,
+            signer_mode: TikTokSignerMode::DirectLocal,
             signer_url: DEFAULT_SIGNER_URL.to_owned(),
             last_room_handle: "@creator".to_owned(),
             crm_auto_tags: CrmAutoTagConfig::default(),

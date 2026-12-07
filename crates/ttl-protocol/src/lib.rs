@@ -47,7 +47,7 @@ pub use events::{
 };
 pub use moderation::{
     AuthBackend, AuthSessionMode, AutoModConfig, AutoModMode, CircuitBreakerState,
-    CustomCommandConfig, ModerationAuditEntry, OutboundAction,
+    CustomCommandConfig, ModerationAuditEntry, OutboundAction, TikTokSignerMode,
 };
 pub use obs::{
     DEFAULT_OBS_HOST, DEFAULT_OBS_PORT, ObsAudioInput, ObsCommand, ObsConnectionState,

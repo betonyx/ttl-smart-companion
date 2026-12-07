@@ -151,6 +151,33 @@ impl AuthBackend {
     }
 }
 
+/// TikTok Live connection / signature provider mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TikTokSignerMode {
+    /// Zero-dependency direct local mode: resolves `room_id` + cookies from TikTok web
+    /// and connects directly to TikTok Webcast without any third-party signer.
+    #[default]
+    DirectLocal,
+    /// EulerStream API (`https://api.eulerstream.com/webcast/rooms/{room_id}/connect`)
+    /// with optional `x-api-key` authentication.
+    EulerStream,
+    /// User-defined custom or self-hosted signer endpoint URL with optional `x-api-key`.
+    CustomSigner,
+}
+
+impl TikTokSignerMode {
+    /// Returns the canonical lowercase string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectLocal => "direct_local",
+            Self::EulerStream => "euler_stream",
+            Self::CustomSigner => "custom_signer",
+        }
+    }
+}
+
 /// Active TikTok session capability mode exposed to UI status indicators (SRS `R.01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]

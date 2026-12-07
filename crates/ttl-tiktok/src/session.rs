@@ -573,12 +573,19 @@ fn state_to_health_event(state: &ConnectionState) -> SystemHealthEvent {
             room_handle,
             code,
             message,
-        } => SystemHealthEvent {
-            subsystem: HealthSubsystem::TikTokIngest,
-            severity: HealthSeverity::Critical,
-            code: code.clone(),
-            message: format!("{room_handle}: {message}"),
-        },
+        } => {
+            let severity = if code == "TIKTOK_DIRECT_BLOCKED" {
+                HealthSeverity::Warn
+            } else {
+                HealthSeverity::Critical
+            };
+            SystemHealthEvent {
+                subsystem: HealthSubsystem::TikTokIngest,
+                severity,
+                code: code.clone(),
+                message: format!("{room_handle}: {message}"),
+            }
+        }
     }
 }
 
@@ -803,5 +810,43 @@ mod tests {
             }
         }
         assert!(saw_http_error);
+    }
+
+    #[tokio::test]
+    async fn direct_blocked_emits_warn_health_event_and_is_not_room_offline() {
+        let blocked = SignerError::DirectBlocked {
+            status: 403,
+            reason: "WAF captcha challenge".to_owned(),
+        };
+        let signer = Arc::new(MockSignatureProvider::scripted(
+            vec![Err(blocked.clone())],
+            Err(blocked),
+        ));
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Disconnected);
+        let cancel = CancellationToken::new();
+
+        IngestSession::default()
+            .run("@g4p_".to_owned(), signer, event_tx, state_tx, cancel)
+            .await;
+
+        assert!(matches!(
+            &*state_rx.borrow(),
+            ConnectionState::FatalError { code, .. } if code == "TIKTOK_DIRECT_BLOCKED"
+        ));
+
+        let mut saw_warn_blocked = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let CoreEvent::SystemHealth(h) = ev {
+                assert_ne!(h.code, "TIKTOK_ROOM_OFFLINE");
+                if h.subsystem == HealthSubsystem::TikTokIngest
+                    && h.severity == HealthSeverity::Warn
+                    && h.code == "TIKTOK_DIRECT_BLOCKED"
+                {
+                    saw_warn_blocked = true;
+                }
+            }
+        }
+        assert!(saw_warn_blocked);
     }
 }

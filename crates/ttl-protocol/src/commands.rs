@@ -7,7 +7,7 @@ use crate::audio::{AudioAliasBinding, TtsPriority};
 use crate::automation::{AutomationRule, ContextProfileConfig};
 use crate::crm::ViewerQuery;
 use crate::events::{ModerationActionKind, ViewerId};
-use crate::moderation::{AutoModConfig, CustomCommandConfig};
+use crate::moderation::{AutoModConfig, CustomCommandConfig, TikTokSignerMode};
 use crate::obs::ObsCommand;
 
 /// Category of synthetic event to emit for offline verification.
@@ -48,6 +48,14 @@ pub enum CoreCommand {
     /// Update the configured HTTP `SignatureProvider` endpoint URL at runtime.
     UpdateSignerUrl {
         /// New signer endpoint URL.
+        signer_url: String,
+    },
+    /// Update the configured TikTok connection mode (`DirectLocal`, `EulerStream`, `CustomSigner`)
+    /// and signer endpoint URL at runtime.
+    UpdateSignerSettings {
+        /// Active TikTok signature/connection provider mode.
+        mode: TikTokSignerMode,
+        /// Signer endpoint URL (used by `EulerStream` and `CustomSigner` modes).
         signer_url: String,
     },
     /// Update persistent creator notes for a viewer in the CRM.

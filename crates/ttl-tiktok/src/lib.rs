@@ -39,6 +39,7 @@ pub use proto::{
 pub use rate_limiter::{ActionClass, EnqueueOutcome, OutboundRateLimiter};
 pub use session::{Authenticated, IngestConfig, IngestSession, ReadOnly};
 pub use signer::{
+    CustomSignerProvider, DEFAULT_EULERSTREAM_API_BASE, DirectLocalProvider, EulerStreamProvider,
     HttpSignatureProvider, MockSignatureProvider, SignatureProvider, SignedSessionParams,
-    normalize_room_handle,
+    normalize_eulerstream_base_url, normalize_room_handle, redact_url_for_log,
 };

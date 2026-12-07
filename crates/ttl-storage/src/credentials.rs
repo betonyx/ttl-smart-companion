@@ -27,6 +27,7 @@ const KEYRING_SERVICE: &str = "ttl-smart-companion";
 const KEYRING_ACCOUNT_SESSION_ID: &str = "tiktok_sessionid";
 const KEYRING_ACCOUNT_TARGET_IDC: &str = "tiktok_tt_target_idc";
 const KEYRING_ACCOUNT_OBS_PASSWORD: &str = "obs_websocket_password";
+const KEYRING_ACCOUNT_SIGNER_API_KEY: &str = "tiktok_signer_api_key";
 
 const VAULT_MAGIC: &[u8; 4] = b"TTLV";
 const VAULT_VERSION: u8 = 1;
@@ -119,6 +120,44 @@ impl ObsPassword {
 impl fmt::Debug for ObsPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("ObsPassword")
+            .field(if self.0.is_empty() {
+                &"<empty>"
+            } else {
+                &"[REDACTED]"
+            })
+            .finish()
+    }
+}
+
+/// Sensitive external TikTok signer API key (e.g. EulerStream `x-api-key`).
+///
+/// Automatically zeroized from memory on drop and always redacted in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SignerApiKey(pub String);
+
+impl SignerApiKey {
+    /// Constructs a new signer API key wrapper after trimming surrounding whitespace.
+    #[must_use]
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self(api_key.into().trim().to_owned())
+    }
+
+    /// Returns the underlying API key string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if the API key is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SignerApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SignerApiKey")
             .field(if self.0.is_empty() {
                 &"<empty>"
             } else {
@@ -251,6 +290,51 @@ impl OsKeyringStore {
         }
     }
 
+    /// Saves the external TikTok signer API key to the OS native credential store (`R.02`).
+    pub fn save_signer_api_key(&self, api_key: &SignerApiKey) -> StorageResult<()> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        if api_key.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(err) => Err(StorageError::Keyring(err.to_string())),
+            }
+        } else {
+            entry
+                .set_password(api_key.as_str())
+                .map_err(|err| StorageError::Keyring(err.to_string()))
+        }
+    }
+
+    /// Loads the external TikTok signer API key from the OS native credential store.
+    /// Returns `Ok(None)` if no API key is stored.
+    pub fn load_signer_api_key(&self) -> StorageResult<Option<SignerApiKey>> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        match entry.get_password() {
+            Ok(val) => {
+                let key = SignerApiKey::new(val);
+                if key.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(key))
+                }
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
+    /// Deletes the stored external TikTok signer API key from the OS native credential store.
+    pub fn clear_signer_api_key(&self) -> StorageResult<()> {
+        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
+            .map_err(|err| StorageError::Keyring(err.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
     /// Saves a declarative `secret` setting for an addon into the OS native credential store.
     pub fn save_addon_secret(
         &self,
@@ -292,7 +376,7 @@ impl OsKeyringStore {
 
 /// Private plaintext payload serialized inside the encrypted vault.
 /// Zeroized immediately on drop.
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct VaultPayload {
     #[serde(default)]
     session_id: String,
@@ -300,6 +384,8 @@ struct VaultPayload {
     tt_target_idc: String,
     #[serde(default)]
     obs_password: String,
+    #[serde(default)]
+    signer_api_key: String,
     #[serde(default)]
     addon_secrets: Vec<(String, String)>,
 }
@@ -339,7 +425,7 @@ impl EncryptedVault {
     }
 
     /// Encrypts `creds` under `passphrase` using Argon2id + XChaCha20-Poly1305 and
-    /// writes the vault atomically to disk, preserving any stored OBS password.
+    /// writes the vault atomically to disk, preserving any stored OBS password and signer API key.
     pub fn save(&self, creds: &TikTokCredentials, passphrase: &str) -> StorageResult<()> {
         if creds.session_id.is_empty() {
             return Err(StorageError::Vault(
@@ -347,19 +433,9 @@ impl EncryptedVault {
             ));
         }
         let mut payload = if self.exists() {
-            self.load_payload(passphrase).unwrap_or(VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            })
+            self.load_payload(passphrase).unwrap_or_default()
         } else {
-            VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            }
+            VaultPayload::default()
         };
         payload.session_id = creds.session_id.clone();
         payload.tt_target_idc = creds.tt_target_idc.clone();
@@ -367,24 +443,41 @@ impl EncryptedVault {
     }
 
     /// Saves the OBS WebSocket v5 password inside the encrypted dual-boot vault,
-    /// preserving any stored TikTok credentials.
+    /// preserving any stored TikTok credentials and signer API key.
     pub fn save_obs_password(&self, password: &ObsPassword, passphrase: &str) -> StorageResult<()> {
         let mut payload = if self.exists() {
-            self.load_payload(passphrase).unwrap_or(VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            })
+            self.load_payload(passphrase).unwrap_or_default()
         } else {
-            VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            }
+            VaultPayload::default()
         };
         payload.obs_password = password.as_str().to_owned();
+        self.save_payload(&payload, passphrase)
+    }
+
+    /// Saves the external TikTok signer API key inside the encrypted dual-boot vault,
+    /// preserving any stored TikTok credentials and OBS password.
+    pub fn save_signer_api_key(
+        &self,
+        api_key: &SignerApiKey,
+        passphrase: &str,
+    ) -> StorageResult<()> {
+        let mut payload = if self.exists() {
+            self.load_payload(passphrase).unwrap_or_default()
+        } else {
+            VaultPayload::default()
+        };
+        payload.signer_api_key = api_key.as_str().to_owned();
+        self.save_payload(&payload, passphrase)
+    }
+
+    /// Clears the stored external TikTok signer API key inside the encrypted dual-boot vault,
+    /// preserving any stored TikTok credentials and OBS password.
+    pub fn clear_signer_api_key(&self, passphrase: &str) -> StorageResult<()> {
+        if !self.exists() {
+            return Ok(());
+        }
+        let mut payload = self.load_payload(passphrase)?;
+        payload.signer_api_key.zeroize();
         self.save_payload(&payload, passphrase)
     }
 
@@ -408,6 +501,16 @@ impl EncryptedVault {
         }
     }
 
+    /// Decrypts and loads the external TikTok signer API key from disk using `passphrase`.
+    pub fn load_signer_api_key(&self, passphrase: &str) -> StorageResult<Option<SignerApiKey>> {
+        let payload = self.load_payload(passphrase)?;
+        if payload.signer_api_key.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(SignerApiKey::new(payload.signer_api_key.clone())))
+        }
+    }
+
     /// Saves a declarative `secret` setting for an addon into the encrypted dual-boot vault.
     pub fn save_addon_secret(
         &self,
@@ -417,19 +520,9 @@ impl EncryptedVault {
         passphrase: &str,
     ) -> StorageResult<()> {
         let mut payload = if self.exists() {
-            self.load_payload(passphrase).unwrap_or(VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            })
+            self.load_payload(passphrase).unwrap_or_default()
         } else {
-            VaultPayload {
-                session_id: String::new(),
-                tt_target_idc: String::new(),
-                obs_password: String::new(),
-                addon_secrets: Vec::new(),
-            }
+            VaultPayload::default()
         };
         let full_key = format!("addon:{addon_id}:{key}");
         payload.addon_secrets.retain(|(k, _)| k != &full_key);
@@ -674,5 +767,44 @@ mod tests {
         creds.zeroize();
         assert!(creds.session_id.is_empty());
         assert!(creds.tt_target_idc.is_empty());
+    }
+
+    #[test]
+    fn signer_api_key_roundtrips_in_encrypted_vault_redacts_debug_and_zeroizes() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault").join("credentials.enc");
+        let vault = EncryptedVault::new(&vault_path);
+
+        let mut api_key = SignerApiKey::new("  euler_live_secret_key_999  ");
+        assert_eq!(api_key.as_str(), "euler_live_secret_key_999");
+
+        // Debug must redact the raw secret.
+        let dbg = format!("{api_key:?}");
+        assert!(!dbg.contains("euler_live_secret_key_999"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Save alongside TikTokCredentials and verify both survive round-trip.
+        let creds = TikTokCredentials::new("sess_abc", "us_east");
+        vault.save(&creds, "vault-pass-123").unwrap();
+        vault.save_signer_api_key(&api_key, "vault-pass-123").unwrap();
+
+        // Raw encrypted file must not contain plaintext API key.
+        let raw_bytes = fs::read(&vault_path).unwrap();
+        let raw_str = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_str.contains("euler_live_secret_key_999"));
+
+        let loaded_key = vault.load_signer_api_key("vault-pass-123").unwrap();
+        assert_eq!(loaded_key, Some(api_key.clone()));
+        assert_eq!(vault.load("vault-pass-123").unwrap(), creds);
+
+        // Clearing API key removes it while preserving TikTokCredentials.
+        vault.clear_signer_api_key("vault-pass-123").unwrap();
+        assert_eq!(vault.load_signer_api_key("vault-pass-123").unwrap(), None);
+        assert_eq!(vault.load("vault-pass-123").unwrap(), creds);
+
+        // Zeroization wipes in-memory secret.
+        api_key.zeroize();
+        assert!(api_key.is_empty());
+        assert_eq!(format!("{api_key:?}"), "SignerApiKey(\"<empty>\")");
     }
 }

@@ -12,10 +12,11 @@ use ttl_protocol::{
     AuthBackend, AutoModConfig, AutoModMode, BattleStatus, CircuitBreakerState, ConnectionState,
     CoreCommand, CoreEvent, CustomCommandConfig, EventEnvelope, EventSource, GoalType,
     HealthSeverity, ModerationActionKind, ModerationStatus, PanelId, PollStatus, StorageMode,
-    SyntheticEventKind, TagSource, ViewerId, ViewerQuery, ViewerSortBy,
+    SyntheticEventKind, TagSource, TikTokSignerMode, ViewerId, ViewerQuery, ViewerSortBy,
 };
 use ttl_storage::{
-    AppConfig, EncryptedVault, OsKeyringStore, TikTokCredentials, write_toml_atomic,
+    AppConfig, DEFAULT_SIGNER_URL, EncryptedVault, OsKeyringStore, SignerApiKey,
+    TikTokCredentials, write_toml_atomic,
 };
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -79,7 +80,9 @@ pub struct TtlApp {
     dock_state: DockState<PanelId>,
     feed_filter: FeedFilter,
     room_handle_input: String,
+    signer_mode_draft: TikTokSignerMode,
     signer_url_input: String,
+    signer_api_key_draft: String,
     replay_speed: f32,
     session_files: Vec<PathBuf>,
     selected_session_idx: Option<usize>,
@@ -152,6 +155,7 @@ impl TtlApp {
         } else {
             config.last_room_handle.clone()
         };
+        let signer_mode_draft = config.signer_mode;
         let signer_url_input = config.signer_url.clone();
         let auth_backend_draft = config.auth_backend;
         let m4 = M4UiState::from_config(&config);
@@ -168,7 +172,9 @@ impl TtlApp {
             dock_state,
             feed_filter: FeedFilter::All,
             room_handle_input,
+            signer_mode_draft,
             signer_url_input,
+            signer_api_key_draft: String::new(),
             replay_speed: 1.0,
             session_files,
             selected_session_idx,
@@ -411,6 +417,7 @@ impl TtlApp {
         self.auth_session_id_draft.zeroize();
         self.auth_target_idc_draft.zeroize();
         self.auth_vault_passphrase_draft.zeroize();
+        self.signer_api_key_draft.zeroize();
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context) {
@@ -425,23 +432,163 @@ impl TtlApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(460.0)
             .show(ctx, |ui| {
-                // Signer URL
+                // TikTok Connection Provider Section
                 ui.label(
-                    RichText::new(self.i18n.t("toolbar.signer_url"))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.signer_url_input)
-                        .desired_width(f32::INFINITY),
+                    RichText::new(self.i18n.t("settings.signer.section"))
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
+
+                let prev_mode = self.signer_mode_draft;
+                ui.vertical(|ui| {
+                    ui.radio_value(
+                        &mut self.signer_mode_draft,
+                        TikTokSignerMode::DirectLocal,
+                        self.i18n.t("settings.signer.mode_direct"),
+                    );
+                    ui.radio_value(
+                        &mut self.signer_mode_draft,
+                        TikTokSignerMode::EulerStream,
+                        self.i18n.t("settings.signer.mode_eulerstream"),
+                    );
+                    ui.radio_value(
+                        &mut self.signer_mode_draft,
+                        TikTokSignerMode::CustomSigner,
+                        self.i18n.t("settings.signer.mode_custom"),
+                    );
+                });
+
+                if self.signer_mode_draft == TikTokSignerMode::EulerStream
+                    && prev_mode != TikTokSignerMode::EulerStream
+                    && (self.signer_url_input.trim().is_empty()
+                        || self
+                            .signer_url_input
+                            .contains("tiktok.eulerstream.com/webcast/fetch"))
+                {
+                    self.signer_url_input = DEFAULT_SIGNER_URL.to_owned();
+                }
+
+                ui.add_space(6.0);
+                if self.signer_mode_draft == TikTokSignerMode::DirectLocal {
+                    ui.label(
+                        RichText::new(self.i18n.t("settings.signer.direct_note"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    // Signer Endpoint URL
+                    ui.label(
+                        RichText::new(self.i18n.t("toolbar.signer_url"))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.signer_url_input)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+
+                    // Secure Signer API Key (stored strictly in OS Keyring / Encrypted Vault)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(self.i18n.t("settings.signer.api_key"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        let (badge_key, badge_color) = if status.has_signer_api_key {
+                            ("settings.signer.key_stored", theme::ACCENT_SUCCESS)
+                        } else {
+                            ("settings.signer.key_not_set", theme::TEXT_MUTED)
+                        };
+                        ui.label(
+                            RichText::new(format!("[{}]", self.i18n.t(badge_key)))
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(badge_color),
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.signer_api_key_draft)
+                            .password(true)
+                            .hint_text(self.i18n.t("settings.signer.api_key_placeholder"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(self.i18n.t("settings.signer.save_key")).clicked() {
+                            let api_key = SignerApiKey::new(self.signer_api_key_draft.clone());
+                            if api_key.is_empty() {
+                                self.status_toast = Some(
+                                    self.i18n.t("settings.signer.key_empty_error").to_owned(),
+                                );
+                            } else {
+                                let save_res = match self.auth_backend_draft {
+                                    AuthBackend::OsKeyring => {
+                                        OsKeyringStore::default().save_signer_api_key(&api_key)
+                                    }
+                                    AuthBackend::EncryptedVault => {
+                                        let vault =
+                                            EncryptedVault::new(self.core.paths().vault_file());
+                                        vault.save_signer_api_key(
+                                            &api_key,
+                                            &self.auth_vault_passphrase_draft,
+                                        )
+                                    }
+                                };
+                                match save_res {
+                                    Ok(()) => {
+                                        let _ = self.core.try_set_signer_api_key(Some(api_key));
+                                        self.signer_api_key_draft.zeroize();
+                                        self.status_toast = Some(
+                                            self.i18n.t("settings.signer.key_saved").to_owned(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.status_toast = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+
+                        if status.has_signer_api_key
+                            && ui.button(self.i18n.t("settings.signer.clear_key")).clicked()
+                        {
+                            let clear_res = match self.auth_backend_draft {
+                                AuthBackend::OsKeyring => {
+                                    OsKeyringStore::default().clear_signer_api_key()
+                                }
+                                AuthBackend::EncryptedVault => {
+                                    let vault = EncryptedVault::new(self.core.paths().vault_file());
+                                    vault.clear_signer_api_key(&self.auth_vault_passphrase_draft)
+                                }
+                            };
+                            match clear_res {
+                                Ok(()) => {
+                                    let _ = self.core.try_set_signer_api_key(None);
+                                    self.signer_api_key_draft.zeroize();
+                                    self.status_toast = Some(
+                                        self.i18n.t("settings.signer.key_cleared").to_owned(),
+                                    );
+                                }
+                                Err(err) => {
+                                    self.status_toast = Some(err.to_string());
+                                }
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
                 if ui.button(self.i18n.t("toolbar.save_settings")).clicked() {
+                    self.config.signer_mode = self.signer_mode_draft;
                     self.config.signer_url = self.signer_url_input.trim().to_owned();
                     self.persist_config_if_writable();
-                    let _ = self.core.try_send_command(CoreCommand::UpdateSignerUrl {
+                    let _ = self.core.try_send_command(CoreCommand::UpdateSignerSettings {
+                        mode: self.config.signer_mode,
                         signer_url: self.config.signer_url.clone(),
                     });
                     self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
@@ -586,6 +733,11 @@ impl TtlApp {
                                     AuthBackend::EncryptedVault,
                                     creds,
                                 );
+                                if let Ok(Some(api_key)) =
+                                    vault.load_signer_api_key(&self.auth_vault_passphrase_draft)
+                                {
+                                    let _ = self.core.try_set_signer_api_key(Some(api_key));
+                                }
                                 self.zeroize_auth_drafts();
                                 self.status_toast =
                                     Some(self.i18n.t("toolbar.auth.authenticated").to_owned());

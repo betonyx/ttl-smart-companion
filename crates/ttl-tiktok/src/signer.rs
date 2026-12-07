@@ -1,8 +1,16 @@
-//! Pluggable async [`SignatureProvider`] trait for obtaining signed TikTok Live
-//! WebSocket URLs (`X-Bogus` / `msToken`) plus default HTTP and offline mock
-//! implementations.
+//! Pluggable async [`SignatureProvider`] trait and three concrete providers:
+//!
+//! 1. [`DirectLocalProvider`] — 100% independent local mode (TikTok web room resolution
+//!    + direct `webcast/im/fetch` Protobuf -> `wss://` handshake, zero third-party SaaS).
+//! 2. [`EulerStreamProvider`] — Current 2026 EulerStream API
+//!    (`GET https://api.eulerstream.com/webcast/rooms/{room_id}/connect?client_enter=true`
+//!    with `x-api-key` header and `x-set-tt-cookie` forwarding).
+//! 3. [`CustomSignerProvider`] — Self-hosted / custom signer URLs supporting both
+//!    binary Protobuf `WebcastResponse` and JSON responses with optional `x-api-key`.
+//! 4. [`MockSignatureProvider`] — Deterministic offline provider for automated tests.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -11,7 +19,9 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
+use crate::actions::AuthSessionCookies;
 use crate::error::SignerError;
 use crate::proto::WebcastResponse;
 
@@ -20,11 +30,15 @@ use crate::proto::WebcastResponse;
 pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Default EulerStream 2026 API base URL.
+pub const DEFAULT_EULERSTREAM_API_BASE: &str = "https://api.eulerstream.com";
+
 const DEFAULT_TIKTOK_WEB_BASE: &str = "https://www.tiktok.com";
+const DEFAULT_TIKTOK_WEBCAST_BASE: &str = "https://webcast.tiktok.com";
 const MAX_ERROR_SNIPPET_BYTES: usize = 256;
 
 /// Signed WebSocket connection parameters returned by a [`SignatureProvider`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedSessionParams {
     /// Signed WebSocket (`ws://` or `wss://`) URL to connect to.
     pub ws_url: String,
@@ -35,6 +49,34 @@ pub struct SignedSessionParams {
     pub room_id: Option<String>,
     /// Initial webcast cursor when reported by the signer.
     pub cursor: Option<String>,
+}
+
+impl fmt::Debug for SignedSessionParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                if lower.contains("cookie")
+                    || lower.contains("auth")
+                    || lower.contains("key")
+                    || lower.contains("token")
+                    || lower.contains("session")
+                {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("SignedSessionParams")
+            .field("ws_url", &self.ws_url)
+            .field("headers", &redacted_headers)
+            .field("room_id", &self.room_id)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 /// Pluggable async signer abstraction (SRS Section 4.4).
@@ -48,7 +90,7 @@ pub trait SignatureProvider: Send + Sync {
     ) -> Result<SignedSessionParams, SignerError>;
 }
 
-/// Normalizes a TikTok room handle by trimming whitespace and stripping a leading `@`.
+/// Normalizes a TikTok room handle by trimming whitespace and stripping leading `@`.
 pub fn normalize_room_handle(raw: &str) -> Result<String, SignerError> {
     let trimmed = raw.trim().trim_start_matches('@').trim();
     if trimmed.is_empty()
@@ -100,6 +142,50 @@ pub fn redact_url_for_log(url: &Url) -> String {
         }
     }
     sanitized.to_string()
+}
+
+/// Normalizes an EulerStream API base URL, defaulting to `https://api.eulerstream.com`,
+/// upgrading legacy `tiktok.eulerstream.com` hosts, and stripping deprecated
+/// `/webcast/fetch` or `/webcast/room_info` path suffixes.
+#[must_use]
+pub fn normalize_eulerstream_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_EULERSTREAM_API_BASE.to_owned();
+    }
+
+    let Ok(mut url) = Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+
+    if url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("tiktok.eulerstream.com"))
+    {
+        let _ = url.set_host(Some("api.eulerstream.com"));
+    }
+
+    let stripped_path = {
+        let path = url.path().trim_end_matches('/');
+        path.strip_suffix("/webcast/fetch")
+            .or_else(|| path.strip_suffix("/webcast/room_info"))
+            .or_else(|| path.strip_suffix("/webcast/rooms"))
+            .unwrap_or(path)
+            .to_owned()
+    };
+    url.set_path(&stripped_path);
+    url.set_query(None);
+    url.set_fragment(None);
+
+    url.to_string().trim_end_matches('/').to_owned()
+}
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(DEFAULT_BROWSER_USER_AGENT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Sanitizes and truncates a response body snippet for safe diagnostic logging.
@@ -156,6 +242,8 @@ fn is_explicit_offline_payload(body: &str) -> bool {
         if lower.contains("cannot get")
             || lower.contains("route not found")
             || lower.contains("endpoint not found")
+            || lower.contains(" dne")
+            || lower.ends_with("dne")
         {
             return false;
         }
@@ -176,38 +264,794 @@ fn is_explicit_offline_payload(body: &str) -> bool {
     false
 }
 
-/// Default HTTP [`SignatureProvider`] supporting EulerStream (`/webcast/fetch`,
-/// `/webcast/room_info`), TikTok web room-ID pre-resolution, and custom JSON signers.
-#[derive(Debug, Clone)]
-pub struct HttpSignatureProvider {
-    endpoint_url: String,
-    api_key: Option<String>,
+enum RoomWebResolution {
+    Live {
+        room_id: String,
+        cookies: BTreeMap<String, String>,
+    },
+    ConfirmedOffline,
+    Blocked {
+        status: u16,
+        reason: String,
+        cookies: BTreeMap<String, String>,
+    },
+    Transient {
+        reason: String,
+        cookies: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedWebRoom {
+    Live { room_id: String },
+    ConfirmedOffline,
+    Unresolved,
+}
+
+async fn fetch_room_from_tiktok_web(
+    client: &reqwest::Client,
+    base_url: &str,
+    unique_id: &str,
+    initial_cookies: &BTreeMap<String, String>,
+) -> RoomWebResolution {
+    let mut cookies = initial_cookies.clone();
+    let trimmed_base = base_url.trim_end_matches('/');
+    let live_url_str = format!("{trimmed_base}/@{unique_id}/live");
+    let Ok(live_url) = Url::parse(&live_url_str) else {
+        return RoomWebResolution::Blocked {
+            status: 0,
+            reason: format!("invalid TikTok web base URL: {trimmed_base}"),
+            cookies,
+        };
+    };
+    let redacted = redact_url_for_log(&live_url);
+
+    let mut req = client
+        .get(live_url)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::REFERER, format!("{trimmed_base}/"))
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "same-origin");
+
+    if let Some(cookie_header) = format_cookie_header(&cookies) {
+        req = req.header(reqwest::header::COOKIE, cookie_header);
+    }
+
+    let response = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let safe_err = err.without_url();
+            warn!(
+                endpoint = %redacted,
+                error = %safe_err,
+                "TikTok web room-ID resolution request failed"
+            );
+            return RoomWebResolution::Transient {
+                reason: format!("request to {redacted} failed: {safe_err}"),
+                cookies,
+            };
+        }
+    };
+
+    let status = response.status();
+    collect_cookies_from_headers(response.headers(), &mut cookies);
+
+    let body = match response.text().await {
+        Ok(text) => text,
+        Err(err) => {
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted,
+                error = %err,
+                "Failed reading TikTok web room page body"
+            );
+            return RoomWebResolution::Transient {
+                reason: format!("failed reading body from {redacted}: {err}"),
+                cookies,
+            };
+        }
+    };
+
+    if status.is_server_error() {
+        let snippet = truncate_body_snippet(&body);
+        warn!(
+            status = status.as_u16(),
+            endpoint = %redacted,
+            body_snippet = %snippet,
+            "TikTok web returned 5xx"
+        );
+        return RoomWebResolution::Transient {
+            reason: format!("HTTP {status} from {redacted}: {snippet}"),
+            cookies,
+        };
+    }
+
+    if !status.is_success() {
+        let snippet = truncate_body_snippet(&body);
+        warn!(
+            status = status.as_u16(),
+            endpoint = %redacted,
+            body_snippet = %snippet,
+            "TikTok web room-ID resolution returned non-2xx"
+        );
+        return RoomWebResolution::Blocked {
+            status: status.as_u16(),
+            reason: format!("TikTok web returned HTTP {status}: {snippet}"),
+            cookies,
+        };
+    }
+
+    match parse_tiktok_live_room_html(&body) {
+        ParsedWebRoom::Live { room_id } => {
+            debug!(
+                room = %unique_id,
+                room_id = %room_id,
+                cookie_count = cookies.len(),
+                "Resolved active TikTok Live room_id from web page"
+            );
+            RoomWebResolution::Live { room_id, cookies }
+        }
+        ParsedWebRoom::ConfirmedOffline => {
+            info!(
+                room = %unique_id,
+                endpoint = %redacted,
+                "TikTok web page explicitly confirmed room is offline"
+            );
+            RoomWebResolution::ConfirmedOffline
+        }
+        ParsedWebRoom::Unresolved => {
+            let snippet = truncate_body_snippet(&body);
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted,
+                body_snippet = %snippet,
+                "TikTok web page did not contain parseable LiveRoom state (possible WAF/captcha)"
+            );
+            RoomWebResolution::Blocked {
+                status: status.as_u16(),
+                reason: format!("WAF/captcha or non-room HTML response: {snippet}"),
+                cookies,
+            }
+        }
+    }
+}
+
+/// 100% independent local [`SignatureProvider`] with zero third-party SaaS dependency.
+///
+/// 1. Resolves `room_id` and `ttwid`/`msToken` cookies from `https://www.tiktok.com/@{handle}/live`
+///    (attaching local `sessionid` cookies when Authenticated mode is enabled).
+/// 2. Calls `https://webcast.tiktok.com/webcast/im/fetch/` directly to obtain the initial
+///    `WebcastResponse` Protobuf (`push_server`, `route_params`, `cursor`, `internal_ext`).
+/// 3. Builds the parameterized `wss://` URL and forwards merged cookies to `tokio-tungstenite`.
+/// 4. Returns [`SignerError::DirectBlocked`] if TikTok enforces WAF/captcha/403/429 (never masked
+///    as `RoomOffline`).
+#[derive(Clone)]
+pub struct DirectLocalProvider {
+    tiktok_web_base_url: String,
+    webcast_base_url: String,
+    session_cookies: Option<AuthSessionCookies>,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for DirectLocalProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectLocalProvider")
+            .field("tiktok_web_base_url", &self.tiktok_web_base_url)
+            .field("webcast_base_url", &self.webcast_base_url)
+            .field("session_cookies", &self.session_cookies)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectLocalProvider {
+    /// Creates a new independent direct local TikTok Live provider.
+    #[must_use]
+    pub fn new(session_cookies: Option<AuthSessionCookies>) -> Self {
+        Self {
+            tiktok_web_base_url: DEFAULT_TIKTOK_WEB_BASE.to_owned(),
+            webcast_base_url: DEFAULT_TIKTOK_WEBCAST_BASE.to_owned(),
+            session_cookies,
+            client: build_http_client(),
+        }
+    }
+
+    /// Overrides the TikTok web and Webcast base URLs (for deterministic local tests).
+    #[must_use]
+    pub fn with_base_urls(
+        mut self,
+        tiktok_web_base_url: impl Into<String>,
+        webcast_base_url: impl Into<String>,
+    ) -> Self {
+        self.tiktok_web_base_url = tiktok_web_base_url.into();
+        self.webcast_base_url = webcast_base_url.into();
+        self
+    }
+
+    fn seed_cookies(&self) -> BTreeMap<String, String> {
+        let mut cookies = BTreeMap::new();
+        if let Some(auth) = &self.session_cookies {
+            let sid = auth.session_id.trim();
+            if !sid.is_empty() {
+                cookies.insert("sessionid".to_owned(), sid.to_owned());
+            }
+            let idc = auth.tt_target_idc.trim();
+            if !idc.is_empty() {
+                cookies.insert("tt-target-idc".to_owned(), idc.to_owned());
+            }
+        }
+        cookies
+    }
+}
+
+#[async_trait]
+impl SignatureProvider for DirectLocalProvider {
+    async fn sign_room_url(
+        &self,
+        room_handle: &str,
+        cursor: Option<&str>,
+    ) -> Result<SignedSessionParams, SignerError> {
+        let unique_id = normalize_room_handle(room_handle)?;
+        let initial_cookies = self.seed_cookies();
+
+        let (room_id, mut cookies) = match fetch_room_from_tiktok_web(
+            &self.client,
+            &self.tiktok_web_base_url,
+            &unique_id,
+            &initial_cookies,
+        )
+        .await
+        {
+            RoomWebResolution::Live { room_id, cookies } => (room_id, cookies),
+            RoomWebResolution::ConfirmedOffline => {
+                return Err(SignerError::RoomOffline(unique_id));
+            }
+            RoomWebResolution::Blocked { status, reason, .. } => {
+                return Err(SignerError::DirectBlocked { status, reason });
+            }
+            RoomWebResolution::Transient { reason, .. } => {
+                return Err(SignerError::Transient(reason));
+            }
+        };
+
+        // Step 2: Direct local Webcast im/fetch request for initial WebcastResponse Protobuf.
+        let webcast_base = self.webcast_base_url.trim_end_matches('/');
+        let mut fetch_url = Url::parse(&format!("{webcast_base}/webcast/im/fetch/"))
+            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
+        {
+            let mut pairs = fetch_url.query_pairs_mut();
+            pairs.append_pair("aid", "1988");
+            pairs.append_pair("app_name", "tiktok_web");
+            pairs.append_pair("app_language", "en");
+            pairs.append_pair("browser_language", "en-US");
+            pairs.append_pair("browser_name", "Mozilla");
+            pairs.append_pair("browser_online", "true");
+            pairs.append_pair("browser_platform", "Win32");
+            pairs.append_pair("browser_version", "5.0 (Windows)");
+            pairs.append_pair("cookie_enabled", "true");
+            pairs.append_pair("device_platform", "web_pc");
+            pairs.append_pair("room_id", &room_id);
+            pairs.append_pair("cursor", cursor.unwrap_or(""));
+            pairs.append_pair("resp_content_type", "protobuf");
+            pairs.append_pair("version_code", "180800");
+            pairs.append_pair("webcast_sdk_version", "1.3.0");
+            pairs.append_pair("update_version_code", "1.3.0");
+        }
+        let redacted_fetch = redact_url_for_log(&fetch_url);
+
+        let web_origin = self.tiktok_web_base_url.trim_end_matches('/');
+        let mut req = self
+            .client
+            .get(fetch_url)
+            .header(reqwest::header::ACCEPT, "application/x-protobuf, */*")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(reqwest::header::ORIGIN, web_origin)
+            .header(
+                reqwest::header::REFERER,
+                format!("{web_origin}/@{unique_id}/live"),
+            );
+        if let Some(cookie_header) = format_cookie_header(&cookies) {
+            req = req.header(reqwest::header::COOKIE, cookie_header);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
+            warn!(
+                endpoint = %redacted_fetch,
+                error = %safe_err,
+                "Direct local TikTok webcast/im/fetch request failed"
+            );
+            SignerError::Transient(format!("request to {redacted_fetch} failed: {safe_err}"))
+        })?;
+
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        collect_cookies_from_headers(response.headers(), &mut cookies);
+
+        if status.is_server_error() {
+            let body = response.text().await.unwrap_or_default();
+            let snippet = truncate_body_snippet(&body);
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                body_snippet = %snippet,
+                "Direct local webcast/im/fetch returned 5xx"
+            );
+            return Err(SignerError::Transient(format!(
+                "HTTP {status} from {redacted_fetch}: {snippet}"
+            )));
+        }
+
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let snippet = truncate_body_snippet(&body);
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                body_snippet = %snippet,
+                "Direct local webcast/im/fetch blocked or rejected"
+            );
+            return Err(SignerError::DirectBlocked {
+                status: status.as_u16(),
+                reason: format!("webcast/im/fetch returned HTTP {status}: {snippet}"),
+            });
+        }
+
+        let bytes = response.bytes().await.map_err(|err| {
+            SignerError::Transient(format!("failed reading body from {redacted_fetch}: {err}"))
+        })?;
+
+        if bytes.is_empty() {
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                "Direct local webcast/im/fetch returned empty Protobuf body"
+            );
+            return Err(SignerError::DirectBlocked {
+                status: status.as_u16(),
+                reason: "TikTok webcast/im/fetch returned an empty Protobuf response".to_owned(),
+            });
+        }
+
+        let trimmed_start = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if content_type.contains("text/html") || trimmed_start == Some(b'<') {
+            let preview = String::from_utf8_lossy(&bytes);
+            let snippet = truncate_body_snippet(&preview);
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                body_snippet = %snippet,
+                "Direct local webcast/im/fetch returned WAF/captcha HTML"
+            );
+            return Err(SignerError::DirectBlocked {
+                status: status.as_u16(),
+                reason: format!("TikTok webcast/im/fetch returned WAF/captcha HTML: {snippet}"),
+            });
+        }
+
+        let resp = WebcastResponse::decode(bytes.as_ref()).map_err(|err| {
+            let preview = String::from_utf8_lossy(&bytes);
+            let snippet = truncate_body_snippet(&preview);
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                body_snippet = %snippet,
+                error = %err,
+                "Direct local webcast/im/fetch returned non-Protobuf payload"
+            );
+            SignerError::DirectBlocked {
+                status: status.as_u16(),
+                reason: format!(
+                    "TikTok webcast/im/fetch returned unparseable Protobuf ({err}): {snippet}"
+                ),
+            }
+        })?;
+
+        if resp.push_server.trim().is_empty() {
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_fetch,
+                room_id = %room_id,
+                "Direct local webcast/im/fetch returned empty push_server"
+            );
+            return Err(SignerError::DirectBlocked {
+                status: status.as_u16(),
+                reason: "TikTok webcast/im/fetch returned empty push_server (unsigned request blocked)"
+                    .to_owned(),
+            });
+        }
+
+        let resolved_room_id = resp
+            .route_params
+            .get("room_id")
+            .cloned()
+            .filter(|id| !id.is_empty())
+            .or(Some(room_id));
+        let next_cursor = (!resp.cursor.is_empty()).then_some(resp.cursor);
+        let internal_ext = (!resp.internal_ext.is_empty()).then_some(resp.internal_ext);
+
+        let ws_url = build_ws_url_from_push_server(
+            &resp.push_server,
+            &resp.route_params,
+            resolved_room_id.as_deref(),
+            next_cursor.as_deref(),
+            internal_ext.as_deref(),
+        )?;
+
+        let headers = finalize_ws_headers(BTreeMap::new(), &cookies);
+        Ok(SignedSessionParams {
+            ws_url,
+            headers,
+            room_id: resolved_room_id,
+            cursor: next_cursor,
+        })
+    }
+}
+
+/// First-class provider for EulerStream's 2026 API (`https://api.eulerstream.com`).
+///
+/// 1. Resolves numeric `room_id` via TikTok web (`/@{handle}/live`), falling back cleanly
+///    to `GET {base}/webcast/room_info?unique_id={handle}` when an `x-api-key` is configured
+///    and TikTok web returns WAF/captcha.
+/// 2. Calls `GET {base}/webcast/rooms/{room_id}/connect?client_enter=true` with
+///    `x-api-key` header (stored in `Zeroizing<String>`).
+/// 3. Parses the returned `WebcastResponse` Protobuf (or JSON payload) and forwards
+///    `x-set-tt-cookie` / `Set-Cookie` headers to the WebSocket handshake.
+#[derive(Clone)]
+pub struct EulerStreamProvider {
+    base_url: String,
+    api_key: Option<Zeroizing<String>>,
     room_resolver_base_url: Option<String>,
     client: reqwest::Client,
 }
 
-impl HttpSignatureProvider {
-    /// Creates a new HTTP signer targeting `endpoint_url` with an optional API key.
+impl fmt::Debug for EulerStreamProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EulerStreamProvider")
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                if self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                    &"[REDACTED]"
+                } else {
+                    &"<none>"
+                },
+            )
+            .field("room_resolver_base_url", &self.room_resolver_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EulerStreamProvider {
+    /// Creates a new EulerStream 2026 API provider targeting `base_url`
+    /// (automatically normalizing empty or legacy `/webcast/fetch` URLs).
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, api_key: Option<Zeroizing<String>>) -> Self {
+        let normalized_base = normalize_eulerstream_base_url(&base_url.into());
+        let room_resolver_base_url = if is_loopback_endpoint(&normalized_base) {
+            None
+        } else {
+            Some(DEFAULT_TIKTOK_WEB_BASE.to_owned())
+        };
+        Self {
+            base_url: normalized_base,
+            api_key,
+            room_resolver_base_url,
+            client: build_http_client(),
+        }
+    }
+
+    /// Overrides the TikTok web room-ID resolution base URL (for deterministic tests).
+    #[must_use]
+    pub fn with_room_resolver_base_url(mut self, base_url: Option<String>) -> Self {
+        self.room_resolver_base_url = base_url;
+        self
+    }
+
+    /// Returns the normalized EulerStream API base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn non_empty_api_key(&self) -> Option<&str> {
+        self.api_key
+            .as_deref()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+    }
+
+    async fn resolve_room_id_via_eulerstream(
+        &self,
+        unique_id: &str,
+        cookies: &mut BTreeMap<String, String>,
+    ) -> Result<String, SignerError> {
+        let mut info_url = Url::parse(&format!("{}/webcast/room_info", self.base_url))
+            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
+        info_url.query_pairs_mut().append_pair("unique_id", unique_id);
+        let redacted = redact_url_for_log(&info_url);
+
+        let mut req = self.client.get(info_url);
+        if let Some(key) = self.non_empty_api_key() {
+            req = req.header("x-api-key", key);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
+            warn!(
+                endpoint = %redacted,
+                error = %safe_err,
+                "EulerStream room_info fallback request failed"
+            );
+            SignerError::Transient(format!("request to {redacted} failed: {safe_err}"))
+        })?;
+
+        let status = response.status();
+        collect_cookies_from_headers(response.headers(), cookies);
+        let body = response.text().await.unwrap_or_default();
+
+        if !status.is_success() {
+            return Err(classify_eulerstream_http_error(
+                status,
+                redacted,
+                &body,
+                unique_id,
+            ));
+        }
+
+        match parse_tiktok_live_room_html(&body) {
+            ParsedWebRoom::Live { room_id } => Ok(room_id),
+            ParsedWebRoom::ConfirmedOffline => Err(SignerError::RoomOffline(unique_id.to_owned())),
+            ParsedWebRoom::Unresolved => {
+                if is_explicit_offline_payload(&body) {
+                    return Err(SignerError::RoomOffline(unique_id.to_owned()));
+                }
+                Err(SignerError::MalformedResponse(format!(
+                    "EulerStream room_info response missing room_id: {}",
+                    truncate_body_snippet(&body)
+                )))
+            }
+        }
+    }
+}
+
+fn classify_eulerstream_http_error(
+    status: reqwest::StatusCode,
+    redacted_url: String,
+    body: &str,
+    unique_id: &str,
+) -> SignerError {
+    let snippet = truncate_body_snippet(body);
+    warn!(
+        status = status.as_u16(),
+        endpoint = %redacted_url,
+        body_snippet = %snippet,
+        "EulerStream API returned non-2xx HTTP status"
+    );
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return SignerError::AuthFailed(format!(
+            "HTTP {status} (invalid or missing EulerStream API key) from {redacted_url}: {snippet}"
+        ));
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return SignerError::Transient(format!(
+            "HTTP 429 (EulerStream API quota/rate limit exceeded) from {redacted_url}: {snippet}"
+        ));
+    }
+    if status.is_server_error() {
+        return SignerError::Transient(format!(
+            "HTTP {status} from {redacted_url}: {snippet}"
+        ));
+    }
+    if is_explicit_offline_payload(body) {
+        return SignerError::RoomOffline(unique_id.to_owned());
+    }
+    SignerError::HttpError {
+        status: status.as_u16(),
+        endpoint: redacted_url,
+        snippet,
+    }
+}
+
+#[async_trait]
+impl SignatureProvider for EulerStreamProvider {
+    async fn sign_room_url(
+        &self,
+        room_handle: &str,
+        cursor: Option<&str>,
+    ) -> Result<SignedSessionParams, SignerError> {
+        let unique_id = normalize_room_handle(room_handle)?;
+        let _ = Url::parse(&self.base_url)
+            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
+
+        // Step 1: Resolve numeric room_id via TikTok web, falling back to EulerStream room_info.
+        let mut cookies = BTreeMap::new();
+        let room_id = if let Some(web_base) = &self.room_resolver_base_url {
+            match fetch_room_from_tiktok_web(&self.client, web_base, &unique_id, &cookies).await {
+                RoomWebResolution::Live {
+                    room_id,
+                    cookies: web_cookies,
+                } => {
+                    cookies = web_cookies;
+                    room_id
+                }
+                RoomWebResolution::ConfirmedOffline => {
+                    return Err(SignerError::RoomOffline(unique_id));
+                }
+                RoomWebResolution::Blocked {
+                    cookies: web_cookies,
+                    ..
+                }
+                | RoomWebResolution::Transient {
+                    cookies: web_cookies,
+                    ..
+                } => {
+                    cookies = web_cookies;
+                    if self.non_empty_api_key().is_some() {
+                        info!(
+                            room = %unique_id,
+                            "TikTok web room_id resolution blocked; falling back to EulerStream room_info"
+                        );
+                        self.resolve_room_id_via_eulerstream(&unique_id, &mut cookies)
+                            .await?
+                    } else {
+                        return Err(SignerError::AuthFailed(
+                            "TikTok web blocked room_id lookup and no EulerStream x-api-key is configured for fallback."
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Room resolver disabled (e.g. loopback tests): resolve via EulerStream room_info.
+            self.resolve_room_id_via_eulerstream(&unique_id, &mut cookies)
+                .await?
+        };
+
+        // Step 2: Call GET {base}/webcast/rooms/{room_id}/connect?client_enter=true
+        let mut connect_url =
+            Url::parse(&format!("{}/webcast/rooms/{room_id}/connect", self.base_url))
+                .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
+        {
+            let mut pairs = connect_url.query_pairs_mut();
+            pairs.append_pair("client_enter", "true");
+            if let Some(cur) = cursor
+                && !cur.is_empty()
+            {
+                pairs.append_pair("cursor", cur);
+            }
+        }
+        let redacted_url = redact_url_for_log(&connect_url);
+
+        let mut req = self.client.get(connect_url);
+        if let Some(key) = self.non_empty_api_key() {
+            req = req.header("x-api-key", key);
+        }
+        if let Some(cookie_header) = format_cookie_header(&cookies) {
+            req = req.header(reqwest::header::COOKIE, cookie_header);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
+            warn!(
+                endpoint = %redacted_url,
+                error = %safe_err,
+                "EulerStream connect request failed"
+            );
+            SignerError::Transient(format!("request to {redacted_url} failed: {safe_err}"))
+        })?;
+
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut final_room_id = Some(room_id);
+        if let Some(header_room_id) = response
+            .headers()
+            .get("x-room-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            final_room_id = Some(header_room_id.to_owned());
+        }
+        collect_cookies_from_headers(response.headers(), &mut cookies);
+
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(classify_eulerstream_http_error(
+                status,
+                redacted_url,
+                &body,
+                &unique_id,
+            ));
+        }
+
+        let bytes = response.bytes().await.map_err(|err| {
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_url,
+                error = %err,
+                "Failed reading EulerStream response body"
+            );
+            SignerError::Transient(format!("failed reading body from {redacted_url}: {err}"))
+        })?;
+
+        parse_signer_body(
+            &bytes,
+            &content_type,
+            status.as_u16(),
+            &redacted_url,
+            final_room_id,
+            &mut cookies,
+        )
+    }
+}
+
+/// Custom / self-hosted HTTP [`SignatureProvider`] preserving compatibility with
+/// local or third-party signers (e.g. `http://127.0.0.1:8080/...`), supporting both
+/// binary Protobuf `WebcastResponse` and JSON (`signedUrl` / `ws_url` / `url`) responses,
+/// plus optional `x-api-key` authentication.
+#[derive(Clone)]
+pub struct CustomSignerProvider {
+    endpoint_url: String,
+    api_key: Option<Zeroizing<String>>,
+    room_resolver_base_url: Option<String>,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for CustomSignerProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomSignerProvider")
+            .field("endpoint_url", &self.endpoint_url)
+            .field(
+                "api_key",
+                if self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                    &"[REDACTED]"
+                } else {
+                    &"<none>"
+                },
+            )
+            .field("room_resolver_base_url", &self.room_resolver_base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Backwards-compatible alias for [`CustomSignerProvider`].
+pub type HttpSignatureProvider = CustomSignerProvider;
+
+impl CustomSignerProvider {
+    /// Creates a new custom HTTP signer targeting `endpoint_url` with an optional API key.
     ///
     /// Automatically enables TikTok web room-ID pre-resolution (`https://www.tiktok.com`)
-    /// for remote signer endpoints while disabling it for local loopback test endpoints.
-    pub fn new(endpoint_url: impl Into<String>, api_key: Option<String>) -> Self {
+    /// for remote signer endpoints while disabling it for local loopback endpoints.
+    #[must_use]
+    pub fn new(endpoint_url: impl Into<String>, api_key: Option<Zeroizing<String>>) -> Self {
         let endpoint_url = endpoint_url.into();
         let room_resolver_base_url = if is_loopback_endpoint(&endpoint_url) {
             None
         } else {
             Some(DEFAULT_TIKTOK_WEB_BASE.to_owned())
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .user_agent(DEFAULT_BROWSER_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint_url,
             api_key,
             room_resolver_base_url,
-            client,
+            client: build_http_client(),
         }
     }
 
@@ -224,115 +1068,204 @@ impl HttpSignatureProvider {
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
     }
+}
 
-    async fn resolve_room_from_web(
+#[async_trait]
+impl SignatureProvider for CustomSignerProvider {
+    async fn sign_room_url(
         &self,
-        base_url: &str,
-        unique_id: &str,
-    ) -> RoomWebResolution {
-        let mut cookies = BTreeMap::new();
-        let trimmed_base = base_url.trim_end_matches('/');
-        let live_url_str = format!("{trimmed_base}/@{unique_id}/live");
-        let Ok(live_url) = Url::parse(&live_url_str) else {
-            return RoomWebResolution::Unresolved { cookies };
-        };
-        let redacted = redact_url_for_log(&live_url);
+        room_handle: &str,
+        cursor: Option<&str>,
+    ) -> Result<SignedSessionParams, SignerError> {
+        let unique_id = normalize_room_handle(room_handle)?;
+        let mut url = Url::parse(self.endpoint_url.trim())
+            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
 
-        let response = match self
-            .client
-            .get(live_url)
-            .header(
-                reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                warn!(
-                    endpoint = %redacted,
-                    error = %err,
-                    "TikTok web room-ID pre-resolution request failed; falling back to signer"
-                );
-                return RoomWebResolution::Unresolved { cookies };
+        // Step 1: Optional TikTok web room_id pre-resolution.
+        let mut resolved_room_id: Option<String> = None;
+        let mut cookies = BTreeMap::new();
+        if let Some(base) = &self.room_resolver_base_url {
+            match fetch_room_from_tiktok_web(&self.client, base, &unique_id, &cookies).await {
+                RoomWebResolution::Live {
+                    room_id,
+                    cookies: web_cookies,
+                } => {
+                    resolved_room_id = Some(room_id);
+                    cookies = web_cookies;
+                }
+                RoomWebResolution::ConfirmedOffline => {
+                    return Err(SignerError::RoomOffline(unique_id));
+                }
+                RoomWebResolution::Blocked {
+                    cookies: web_cookies,
+                    ..
+                }
+                | RoomWebResolution::Transient {
+                    cookies: web_cookies,
+                    ..
+                } => {
+                    cookies = web_cookies;
+                }
             }
-        };
+        }
+
+        // Step 2: Build query parameters compatible with self-hosted signers.
+        let existing_keys: BTreeSet<String> =
+            url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !existing_keys.contains("unique_id") {
+                pairs.append_pair("unique_id", &unique_id);
+            }
+            if !existing_keys.contains("uniqueId") {
+                pairs.append_pair("uniqueId", &unique_id);
+            }
+            if let Some(ref rid) = resolved_room_id
+                && !existing_keys.contains("room_id")
+            {
+                pairs.append_pair("room_id", rid);
+            }
+            if !existing_keys.contains("client") {
+                pairs.append_pair("client", "ttl-smart-companion");
+            }
+            if let Some(cur) = cursor
+                && !cur.is_empty()
+                && !existing_keys.contains("cursor")
+            {
+                pairs.append_pair("cursor", cur);
+            }
+        }
+
+        let redacted_url = redact_url_for_log(&url);
+
+        let mut req = self.client.get(url);
+        if let Some(key) = self.api_key.as_deref()
+            && !key.trim().is_empty()
+        {
+            req = req.header("x-api-key", key.trim());
+        }
+        if let Some(cookie_header) = format_cookie_header(&cookies) {
+            req = req.header(reqwest::header::COOKIE, cookie_header);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            let safe_err = err.without_url();
+            warn!(
+                endpoint = %redacted_url,
+                error = %safe_err,
+                "Custom TikTok signer network request failed"
+            );
+            SignerError::Transient(format!("request to {redacted_url} failed: {safe_err}"))
+        })?;
 
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if let Some(header_room_id) = response
+            .headers()
+            .get("x-room-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            resolved_room_id = Some(header_room_id.to_owned());
+        }
         collect_cookies_from_headers(response.headers(), &mut cookies);
 
-        let body = match response.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                warn!(
-                    status = status.as_u16(),
-                    endpoint = %redacted,
-                    error = %err,
-                    "Failed reading TikTok web room page body; falling back to signer"
-                );
-                return RoomWebResolution::Unresolved { cookies };
-            }
-        };
-
         if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let snippet = truncate_body_snippet(&body);
             warn!(
                 status = status.as_u16(),
-                endpoint = %redacted,
-                body_snippet = %truncate_body_snippet(&body),
-                "TikTok web room-ID pre-resolution returned non-2xx; falling back to signer"
+                endpoint = %redacted_url,
+                body_snippet = %snippet,
+                "Custom TikTok signer returned non-2xx HTTP status"
             );
-            return RoomWebResolution::Unresolved { cookies };
+
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(SignerError::AuthFailed(format!(
+                    "HTTP {status} from {redacted_url}: {snippet}"
+                )));
+            }
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(SignerError::Transient(format!(
+                    "HTTP {status} from {redacted_url}: {snippet}"
+                )));
+            }
+            if is_explicit_offline_payload(&body) {
+                return Err(SignerError::RoomOffline(unique_id));
+            }
+            return Err(SignerError::HttpError {
+                status: status.as_u16(),
+                endpoint: redacted_url,
+                snippet,
+            });
         }
 
-        match parse_tiktok_live_room_html(&body) {
-            ParsedWebRoom::Live { room_id } => {
-                debug!(
-                    room = %unique_id,
-                    room_id = %room_id,
-                    cookie_count = cookies.len(),
-                    "Resolved active TikTok Live room_id from web page"
-                );
-                RoomWebResolution::Live { room_id, cookies }
-            }
-            ParsedWebRoom::ConfirmedOffline => {
-                info!(
-                    room = %unique_id,
-                    endpoint = %redacted,
-                    "TikTok web page explicitly confirmed room is offline"
-                );
-                RoomWebResolution::ConfirmedOffline
-            }
-            ParsedWebRoom::Unresolved => {
-                warn!(
-                    status = status.as_u16(),
-                    endpoint = %redacted,
-                    body_snippet = %truncate_body_snippet(&body),
-                    "TikTok web page did not contain parseable LiveRoom state; falling back to signer"
-                );
-                RoomWebResolution::Unresolved { cookies }
-            }
-        }
+        let bytes = response.bytes().await.map_err(|err| {
+            warn!(
+                status = status.as_u16(),
+                endpoint = %redacted_url,
+                error = %err,
+                "Failed reading custom TikTok signer response body"
+            );
+            SignerError::Transient(format!("failed reading body from {redacted_url}: {err}"))
+        })?;
+
+        parse_signer_body(
+            &bytes,
+            &content_type,
+            status.as_u16(),
+            &redacted_url,
+            resolved_room_id,
+            &mut cookies,
+        )
     }
 }
 
-enum RoomWebResolution {
-    Live {
-        room_id: String,
-        cookies: BTreeMap<String, String>,
-    },
-    ConfirmedOffline,
-    Unresolved {
-        cookies: BTreeMap<String, String>,
-    },
-}
+fn parse_signer_body(
+    bytes: &[u8],
+    content_type: &str,
+    status_code: u16,
+    redacted_url: &str,
+    resolved_room_id: Option<String>,
+    cookies: &mut BTreeMap<String, String>,
+) -> Result<SignedSessionParams, SignerError> {
+    let trimmed_start = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let treat_as_json = content_type.contains("json") || trimmed_start == Some(b'{');
 
-#[derive(Debug, PartialEq, Eq)]
-enum ParsedWebRoom {
-    Live { room_id: String },
-    ConfirmedOffline,
-    Unresolved,
+    if treat_as_json {
+        let body_str = String::from_utf8_lossy(bytes);
+        parse_signer_json(&body_str, resolved_room_id, cookies).inspect_err(|err| {
+            warn!(
+                status = status_code,
+                endpoint = %redacted_url,
+                body_snippet = %truncate_body_snippet(&body_str),
+                error = %err,
+                "Failed parsing JSON signer response"
+            );
+        })
+    } else {
+        parse_signer_protobuf(bytes, resolved_room_id, cookies).inspect_err(|err| {
+            let preview = String::from_utf8_lossy(bytes);
+            warn!(
+                status = status_code,
+                endpoint = %redacted_url,
+                content_type = %content_type,
+                body_len = bytes.len(),
+                body_snippet = %truncate_body_snippet(&preview),
+                error = %err,
+                "Failed parsing binary Protobuf signer response"
+            );
+        })
+    }
 }
 
 fn is_loopback_endpoint(endpoint_url: &str) -> bool {
@@ -360,11 +1293,23 @@ fn parse_tiktok_live_room_html(body: &str) -> ParsedWebRoom {
         return ParsedWebRoom::Unresolved;
     };
 
+    if val.get("isLive").and_then(serde_json::Value::as_bool) == Some(false)
+        || val.get("is_live").and_then(serde_json::Value::as_bool) == Some(false)
+        || val
+            .pointer("/data/is_live")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    {
+        return ParsedWebRoom::ConfirmedOffline;
+    }
+
     let live_room = val
         .pointer("/LiveRoom/liveRoomUserInfo/liveRoom")
         .or_else(|| val.pointer("/__DEFAULT_SCOPE__/webapp.live-detail/liveRoom"))
         .or_else(|| val.pointer("/data/liveRoom"))
-        .or_else(|| val.get("liveRoom"));
+        .or_else(|| val.pointer("/data/room_info"))
+        .or_else(|| val.get("liveRoom"))
+        .or_else(|| val.get("data"));
 
     let user_obj = val
         .pointer("/LiveRoom/liveRoomUserInfo/user")
@@ -384,9 +1329,7 @@ fn parse_tiktok_live_room_html(body: &str) -> ParsedWebRoom {
 
     let room_id = live_room
         .and_then(|lr| extract_string_or_number(lr, &["roomId", "room_id", "id_str", "id"]))
-        .or_else(|| {
-            user_obj.and_then(|u| extract_string_or_number(u, &["roomId", "room_id"]))
-        })
+        .or_else(|| user_obj.and_then(|u| extract_string_or_number(u, &["roomId", "room_id"])))
         .or_else(|| extract_string_or_number(&val, &["roomId", "room_id"]));
 
     // TikTok LiveRoom status: 2 = actively live, 4 = ended/offline.
@@ -454,9 +1397,7 @@ fn extract_string_or_number(obj: &serde_json::Value, keys: &[&str]) -> Option<St
 }
 
 fn is_valid_room_id(room_id: &str) -> bool {
-    !room_id.is_empty()
-        && room_id != "0"
-        && room_id.chars().all(|c| c.is_ascii_digit())
+    !room_id.is_empty() && room_id != "0" && room_id.chars().all(|c| c.is_ascii_digit())
 }
 
 fn collect_cookies_from_headers(
@@ -530,10 +1471,8 @@ fn build_ws_url_from_push_server(
     let mut url = Url::parse(trimmed)
         .map_err(|err| SignerError::MalformedResponse(format!("invalid push_server URL: {err}")))?;
 
-    let existing_keys: std::collections::BTreeSet<String> = url
-        .query_pairs()
-        .map(|(k, _)| k.into_owned())
-        .collect();
+    let existing_keys: BTreeSet<String> =
+        url.query_pairs().map(|(k, _)| k.into_owned()).collect();
 
     {
         let mut pairs = url.query_pairs_mut();
@@ -614,7 +1553,6 @@ fn parse_signer_json(
     let root: SignerJsonPayload = serde_json::from_str(body)
         .map_err(|err| SignerError::MalformedResponse(format!("invalid signer JSON: {err}")))?;
 
-    // Collect top-level cookies/tokens before unwrapping nested `response` or `data`.
     absorb_json_cookies(&root, cookies);
     let top_headers = root.headers;
     let top_room_id = root.room_id;
@@ -627,29 +1565,36 @@ fn parse_signer_json(
         root.response.or(root.data)
     };
 
-    let (ws_url_opt, push_server_opt, route_params, inner_headers, inner_room_id, inner_cursor, inner_ext) =
-        if let Some(nested) = inner {
-            absorb_json_cookies(&nested, cookies);
-            (
-                nested.ws_url,
-                nested.push_server,
-                nested.route_params,
-                nested.headers,
-                nested.room_id,
-                nested.cursor,
-                nested.internal_ext,
-            )
-        } else {
-            (
-                root.ws_url,
-                root.push_server,
-                root.route_params,
-                BTreeMap::new(),
-                None,
-                None,
-                None,
-            )
-        };
+    let (
+        ws_url_opt,
+        push_server_opt,
+        route_params,
+        inner_headers,
+        inner_room_id,
+        inner_cursor,
+        inner_ext,
+    ) = if let Some(nested) = inner {
+        absorb_json_cookies(&nested, cookies);
+        (
+            nested.ws_url,
+            nested.push_server,
+            nested.route_params,
+            nested.headers,
+            nested.room_id,
+            nested.cursor,
+            nested.internal_ext,
+        )
+    } else {
+        (
+            root.ws_url,
+            root.push_server,
+            root.route_params,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+        )
+    };
 
     let room_id = inner_room_id.or(top_room_id).or(fallback_room_id);
     let cursor = inner_cursor.or(top_cursor);
@@ -752,7 +1697,6 @@ fn finalize_ws_headers(
     mut headers: BTreeMap<String, String>,
     cookies: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    // Merge any existing Cookie header from signer with extracted ttwid/msToken cookies.
     let mut combined_cookies = cookies.clone();
     let existing_cookie_key = headers
         .keys()
@@ -775,184 +1719,6 @@ fn finalize_ws_headers(
     }
 
     headers.into_iter().collect()
-}
-
-#[async_trait]
-impl SignatureProvider for HttpSignatureProvider {
-    async fn sign_room_url(
-        &self,
-        room_handle: &str,
-        cursor: Option<&str>,
-    ) -> Result<SignedSessionParams, SignerError> {
-        let unique_id = normalize_room_handle(room_handle)?;
-        let mut url = Url::parse(self.endpoint_url.trim())
-            .map_err(|err| SignerError::InvalidEndpoint(err.to_string()))?;
-
-        // Step 1: Resolve room_id and initial cookies (ttwid/msToken) from TikTok web when enabled.
-        let mut resolved_room_id: Option<String> = None;
-        let mut cookies = BTreeMap::new();
-        if let Some(base) = &self.room_resolver_base_url {
-            match self.resolve_room_from_web(base, &unique_id).await {
-                RoomWebResolution::Live {
-                    room_id,
-                    cookies: web_cookies,
-                } => {
-                    resolved_room_id = Some(room_id);
-                    cookies = web_cookies;
-                }
-                RoomWebResolution::ConfirmedOffline => {
-                    return Err(SignerError::RoomOffline(unique_id));
-                }
-                RoomWebResolution::Unresolved {
-                    cookies: web_cookies,
-                } => {
-                    cookies = web_cookies;
-                }
-            }
-        }
-
-        // Step 2: Build signer query parameters compatible with EulerStream & custom signers.
-        let existing_keys: std::collections::BTreeSet<String> = url
-            .query_pairs()
-            .map(|(k, _)| k.into_owned())
-            .collect();
-        {
-            let mut pairs = url.query_pairs_mut();
-            if !existing_keys.contains("unique_id") {
-                pairs.append_pair("unique_id", &unique_id);
-            }
-            if !existing_keys.contains("uniqueId") {
-                pairs.append_pair("uniqueId", &unique_id);
-            }
-            if let Some(ref rid) = resolved_room_id
-                && !existing_keys.contains("room_id")
-            {
-                pairs.append_pair("room_id", rid);
-            }
-            if !existing_keys.contains("client") {
-                pairs.append_pair("client", "ttl-smart-companion");
-            }
-            if let Some(cur) = cursor
-                && !cur.is_empty()
-                && !existing_keys.contains("cursor")
-            {
-                pairs.append_pair("cursor", cur);
-            }
-        }
-
-        let redacted_url = redact_url_for_log(&url);
-
-        let mut req = self.client.get(url);
-        if let Some(key) = &self.api_key
-            && !key.trim().is_empty()
-        {
-            req = req.header("x-api-key", key.trim());
-        }
-        if let Some(cookie_header) = format_cookie_header(&cookies) {
-            req = req.header(reqwest::header::COOKIE, cookie_header);
-        }
-
-        let response = req.send().await.map_err(|err| {
-            warn!(
-                endpoint = %redacted_url,
-                error = %err,
-                "TikTok signer network request failed"
-            );
-            SignerError::Transient(format!("request to {redacted_url} failed: {err}"))
-        })?;
-
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if let Some(header_room_id) = response
-            .headers()
-            .get("x-room-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
-            resolved_room_id = Some(header_room_id.to_owned());
-        }
-        collect_cookies_from_headers(response.headers(), &mut cookies);
-
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            let snippet = truncate_body_snippet(&body);
-            warn!(
-                status = status.as_u16(),
-                endpoint = %redacted_url,
-                body_snippet = %snippet,
-                "TikTok signer returned non-2xx HTTP status"
-            );
-
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(SignerError::AuthFailed(format!(
-                    "HTTP {status} from {redacted_url}: {snippet}"
-                )));
-            }
-            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(SignerError::Transient(format!(
-                    "HTTP {status} from {redacted_url}: {snippet}"
-                )));
-            }
-            if is_explicit_offline_payload(&body) {
-                return Err(SignerError::RoomOffline(unique_id));
-            }
-            return Err(SignerError::HttpError {
-                status: status.as_u16(),
-                endpoint: redacted_url,
-                snippet,
-            });
-        }
-
-        let bytes = response.bytes().await.map_err(|err| {
-            warn!(
-                status = status.as_u16(),
-                endpoint = %redacted_url,
-                error = %err,
-                "Failed reading TikTok signer response body"
-            );
-            SignerError::Transient(format!("failed reading body from {redacted_url}: {err}"))
-        })?;
-
-        let trimmed_start = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
-        let treat_as_json = content_type.contains("json") || trimmed_start == Some(b'{');
-
-        let parsed = if treat_as_json {
-            let body_str = String::from_utf8_lossy(&bytes);
-            parse_signer_json(&body_str, resolved_room_id, &mut cookies).inspect_err(|err| {
-                warn!(
-                    status = status.as_u16(),
-                    endpoint = %redacted_url,
-                    body_snippet = %truncate_body_snippet(&body_str),
-                    error = %err,
-                    "Failed parsing JSON signer response"
-                );
-            })?
-        } else {
-            parse_signer_protobuf(&bytes, resolved_room_id, &cookies).inspect_err(|err| {
-                let preview = String::from_utf8_lossy(&bytes);
-                warn!(
-                    status = status.as_u16(),
-                    endpoint = %redacted_url,
-                    content_type = %content_type,
-                    body_len = bytes.len(),
-                    body_snippet = %truncate_body_snippet(&preview),
-                    error = %err,
-                    "Failed parsing binary Protobuf signer response"
-                );
-            })?
-        };
-
-        Ok(parsed)
-    }
 }
 
 /// Deterministic offline [`SignatureProvider`] for automated unit and integration tests.
@@ -1031,13 +1797,14 @@ mod tests {
     use super::*;
 
     async fn spawn_one_shot_http_server(
+        path_suffix: &str,
         status_line: &'static str,
         extra_headers: &'static str,
         body: Vec<u8>,
     ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let url = format!("http://{addr}/webcast/fetch");
+        let url = format!("http://{addr}{path_suffix}");
 
         let handle = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -1070,13 +1837,60 @@ mod tests {
     }
 
     #[test]
+    fn normalize_eulerstream_base_url_upgrades_legacy_host_and_strips_deprecated_path() {
+        assert_eq!(
+            normalize_eulerstream_base_url("https://tiktok.eulerstream.com/webcast/fetch"),
+            "https://api.eulerstream.com"
+        );
+        assert_eq!(
+            normalize_eulerstream_base_url("https://api.eulerstream.com/webcast/fetch/"),
+            "https://api.eulerstream.com"
+        );
+        assert_eq!(
+            normalize_eulerstream_base_url(""),
+            "https://api.eulerstream.com"
+        );
+        assert_eq!(
+            normalize_eulerstream_base_url("https://api.eulerstream.com/"),
+            "https://api.eulerstream.com"
+        );
+    }
+
+    #[test]
+    fn provider_debug_redacts_api_keys_and_session_cookies() {
+        let euler = EulerStreamProvider::new(
+            "https://api.eulerstream.com",
+            Some(Zeroizing::new("euler_secret_xyz_123".to_owned())),
+        );
+        let euler_dbg = format!("{euler:?}");
+        assert!(!euler_dbg.contains("euler_secret_xyz_123"));
+        assert!(euler_dbg.contains("[REDACTED]"));
+
+        let custom = CustomSignerProvider::new(
+            "http://127.0.0.1:8080/sign",
+            Some(Zeroizing::new("custom_secret_456".to_owned())),
+        );
+        let custom_dbg = format!("{custom:?}");
+        assert!(!custom_dbg.contains("custom_secret_456"));
+        assert!(custom_dbg.contains("[REDACTED]"));
+
+        let direct = DirectLocalProvider::new(Some(AuthSessionCookies::new(
+            "sess_secret_789",
+            "useast2a",
+        )));
+        let direct_dbg = format!("{direct:?}");
+        assert!(!direct_dbg.contains("sess_secret_789"));
+        assert!(direct_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn redact_url_masks_api_keys_and_tokens() {
         let url = Url::parse(
-            "https://tiktok.eulerstream.com/webcast/fetch?unique_id=g4p_&apiKey=secret_123&msToken=tok_abc",
+            "https://api.eulerstream.com/webcast/rooms/123/connect?client_enter=true&apiKey=secret_123&msToken=tok_abc",
         )
         .unwrap();
         let redacted = redact_url_for_log(&url);
-        assert!(redacted.contains("unique_id=g4p_"));
+        assert!(redacted.contains("client_enter=true"));
         assert!(!redacted.contains("secret_123"));
         assert!(!redacted.contains("tok_abc"));
         assert!(redacted.contains("apiKey=%5BREDACTED%5D"));
@@ -1107,63 +1921,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_http_404_is_not_masked_as_room_offline() {
-        let (url, server) = spawn_one_shot_http_server(
-            "404 Not Found",
-            "Content-Type: text/plain\r\n",
-            b"Cannot GET /webcast/fetch".to_vec(),
+    async fn direct_local_provider_resolves_sigi_state_then_im_fetch_protobuf_to_wss() {
+        let web_html = r#"<html><script id="SIGI_STATE" type="application/json">{"LiveRoom":{"liveRoomUserInfo":{"liveRoom":{"roomId":"7445556667778889990","status":2}}}}</script></html>"#;
+        let (web_base, web_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: text/html\r\nSet-Cookie: ttwid=web_ttwid_local; Path=/\r\n",
+            web_html.as_bytes().to_vec(),
         )
         .await;
 
-        let signer = HttpSignatureProvider::new(url, None);
-        let err = signer.sign_room_url("@g4p_", None).await.unwrap_err();
-        let req = server.await.unwrap();
-
-        assert!(
-            req.contains("unique_id=g4p_"),
-            "expected stripped handle in request query, got: {req}"
-        );
-        assert!(
-            !req.contains("%40g4p_") && !req.contains("@g4p_"),
-            "handle must not retain leading @ in HTTP request: {req}"
-        );
-        assert!(
-            !matches!(err, SignerError::RoomOffline(_)),
-            "generic 404 must NOT be masked as RoomOffline, got: {err:?}"
-        );
-        assert!(matches!(
-            err,
-            SignerError::HttpError { status: 404, ref snippet, .. }
-            if snippet.contains("Cannot GET")
-        ));
-    }
-
-    #[tokio::test]
-    async fn explicit_offline_json_404_reports_room_offline() {
-        let (url, _server) = spawn_one_shot_http_server(
-            "404 Not Found",
-            "Content-Type: application/json\r\n",
-            br#"{"code":"NOT_LIVE","message":"User is not currently live"}"#.to_vec(),
-        )
-        .await;
-
-        let signer = HttpSignatureProvider::new(url, None);
-        let err = signer.sign_room_url("@g4p_", None).await.unwrap_err();
-        assert_eq!(err, SignerError::RoomOffline("g4p_".to_owned()));
-    }
-
-    #[tokio::test]
-    async fn parses_eulerstream_binary_protobuf_response_and_cookies() {
         let mut route_params = BTreeMap::new();
-        route_params.insert("room_id".to_owned(), "7449876543210987654".to_owned());
-        route_params.insert("wrss".to_owned(), "abc123".to_owned());
+        route_params.insert("room_id".to_owned(), "7445556667778889990".to_owned());
+        route_params.insert("wrss".to_owned(), "direct_sig_1".to_owned());
 
         let proto = WebcastResponse {
             messages: Vec::new(),
-            cursor: "cur_999".to_owned(),
+            cursor: "cur_direct_1".to_owned(),
             fetch_interval: 1000,
             now: 1_733_600_000,
-            internal_ext: "ext_xyz".to_owned(),
+            internal_ext: "ext_direct_1".to_owned(),
             fetch_type: 2,
             route_params,
             heartbeat_duration: 10_000,
@@ -1171,23 +1948,37 @@ mod tests {
             push_server: "wss://webcast16-ws-c-useast2a.tiktok.com/webcast/im/push/v2/".to_owned(),
         };
 
-        let (url, _server) = spawn_one_shot_http_server(
+        let (webcast_base, webcast_server) = spawn_one_shot_http_server(
+            "",
             "200 OK",
-            "Content-Type: application/octet-stream\r\nx-room-id: 7449876543210987654\r\nx-set-tt-cookie: ttwid=1%7Ctest_ttwid; Path=/; HttpOnly\r\nSet-Cookie: msToken=tok_live_42; Path=/\r\n",
+            "Content-Type: application/x-protobuf\r\nSet-Cookie: msToken=ms_direct_99; Path=/\r\n",
             proto.encode_to_vec(),
         )
         .await;
 
-        let signer = HttpSignatureProvider::new(url, None);
-        let params = signer.sign_room_url("@tlacuache_", None).await.unwrap();
+        let provider = DirectLocalProvider::new(Some(AuthSessionCookies::new(
+            "local_sess_123",
+            "useast2a",
+        )))
+        .with_base_urls(web_base, webcast_base);
 
-        assert_eq!(params.room_id.as_deref(), Some("7449876543210987654"));
-        assert_eq!(params.cursor.as_deref(), Some("cur_999"));
+        let params = provider.sign_room_url("  @g4p_ ", None).await.unwrap();
+        let web_req = web_server.await.unwrap();
+        let webcast_req = webcast_server.await.unwrap();
+
+        assert!(web_req.starts_with("GET /@g4p_/live HTTP/1.1"));
+        assert!(web_req.to_ascii_lowercase().contains("sessionid=local_sess_123"));
+        assert!(webcast_req.starts_with("GET /webcast/im/fetch/?"));
+        assert!(webcast_req.contains("room_id=7445556667778889990"));
+        assert!(webcast_req.contains("aid=1988"));
+        assert!(webcast_req.to_ascii_lowercase().contains("ttwid=web_ttwid_local"));
+
+        assert_eq!(params.room_id.as_deref(), Some("7445556667778889990"));
+        assert_eq!(params.cursor.as_deref(), Some("cur_direct_1"));
         assert!(params.ws_url.starts_with("wss://webcast16-ws-c-useast2a.tiktok.com/"));
-        assert!(params.ws_url.contains("room_id=7449876543210987654"));
-        assert!(params.ws_url.contains("wrss=abc123"));
-        assert!(params.ws_url.contains("cursor=cur_999"));
-        assert!(params.ws_url.contains("internal_ext=ext_xyz"));
+        assert!(params.ws_url.contains("wrss=direct_sig_1"));
+        assert!(params.ws_url.contains("cursor=cur_direct_1"));
+        assert!(params.ws_url.contains("internal_ext=ext_direct_1"));
 
         let cookie_hdr = params
             .headers
@@ -1195,23 +1986,184 @@ mod tests {
             .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
-        assert!(cookie_hdr.contains("ttwid=1%7Ctest_ttwid"));
-        assert!(cookie_hdr.contains("msToken=tok_live_42"));
-
-        let ua_hdr = params
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-        assert_eq!(ua_hdr, DEFAULT_BROWSER_USER_AGENT);
+        assert!(cookie_hdr.contains("ttwid=web_ttwid_local"));
+        assert!(cookie_hdr.contains("msToken=ms_direct_99"));
     }
 
     #[tokio::test]
-    async fn parses_nested_json_signer_payload_with_tokens() {
+    async fn direct_local_provider_classifies_waf_captcha_as_direct_blocked_never_offline() {
+        let waf_html = "<html><body>Please verify you are human (captcha)</body></html>";
+        let (web_base, _web_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            waf_html.as_bytes().to_vec(),
+        )
+        .await;
+
+        let provider = DirectLocalProvider::new(None)
+            .with_base_urls(web_base, "http://127.0.0.1:9");
+
+        let err = provider.sign_room_url("@g4p_", None).await.unwrap_err();
+        assert_eq!(err.code(), "TIKTOK_DIRECT_BLOCKED");
+        assert!(
+            matches!(err, SignerError::DirectBlocked { status: 200, .. }),
+            "expected DirectBlocked, got {err:?}"
+        );
+        assert!(!matches!(err, SignerError::RoomOffline(_)));
+    }
+
+    #[tokio::test]
+    async fn eulerstream_provider_calls_v2026_rooms_connect_with_api_key_and_cookies() {
+        let web_html = r#"<html><script id="SIGI_STATE" type="application/json">{"LiveRoom":{"liveRoomUserInfo":{"liveRoom":{"roomId":"7449876543210987654","status":2}}}}</script></html>"#;
+        let (web_base, web_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: text/html\r\nSet-Cookie: ttwid=web_ttwid_2; Path=/\r\n",
+            web_html.as_bytes().to_vec(),
+        )
+        .await;
+
+        let mut route_params = BTreeMap::new();
+        route_params.insert("room_id".to_owned(), "7449876543210987654".to_owned());
+        route_params.insert("wrss".to_owned(), "euler_sig_2026".to_owned());
+
+        let proto = WebcastResponse {
+            messages: Vec::new(),
+            cursor: "cur_euler_2026".to_owned(),
+            fetch_interval: 1000,
+            now: 1_733_600_000,
+            internal_ext: "ext_euler".to_owned(),
+            fetch_type: 2,
+            route_params,
+            heartbeat_duration: 10_000,
+            need_ack: false,
+            push_server: "wss://webcast16-ws-c-useast2a.tiktok.com/webcast/im/push/v2/".to_owned(),
+        };
+
+        let (euler_base, euler_server) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: application/octet-stream\r\nx-room-id: 7449876543210987654\r\nx-set-tt-cookie: ttwid=1%7Ceuler_ttwid; Path=/; HttpOnly\r\nSet-Cookie: msToken=tok_euler_42; Path=/\r\n",
+            proto.encode_to_vec(),
+        )
+        .await;
+
+        let provider = EulerStreamProvider::new(
+            format!("{euler_base}/webcast/fetch"),
+            Some(Zeroizing::new("euler_api_key_secret_42".to_owned())),
+        )
+        .with_room_resolver_base_url(Some(web_base));
+
+        let params = provider.sign_room_url("@tlacuache_", None).await.unwrap();
+        let _web_req = web_server.await.unwrap();
+        let euler_req = euler_server.await.unwrap();
+
+        assert!(
+            euler_req.starts_with("GET /webcast/rooms/7449876543210987654/connect?client_enter=true HTTP/1.1"),
+            "unexpected EulerStream request line: {euler_req}"
+        );
+        assert!(
+            euler_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: euler_api_key_secret_42"),
+            "expected x-api-key header in EulerStream request: {euler_req}"
+        );
+
+        assert_eq!(params.room_id.as_deref(), Some("7449876543210987654"));
+        assert_eq!(params.cursor.as_deref(), Some("cur_euler_2026"));
+        assert!(params.ws_url.contains("wrss=euler_sig_2026"));
+
+        let cookie_hdr = params
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(cookie_hdr.contains("ttwid=1%7Ceuler_ttwid"));
+        assert!(cookie_hdr.contains("msToken=tok_euler_42"));
+    }
+
+    #[tokio::test]
+    async fn eulerstream_provider_surfaces_401_and_429_errors_accurately() {
+        let web_html = r#"<html><script id="SIGI_STATE" type="application/json">{"LiveRoom":{"liveRoomUserInfo":{"liveRoom":{"roomId":"744111222333","status":2}}}}</script></html>"#;
+
+        // 401 Invalid API Key -> AuthFailed
+        let (web_base_401, _) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            web_html.as_bytes().to_vec(),
+        )
+        .await;
+        let (euler_base_401, _) = spawn_one_shot_http_server(
+            "",
+            "401 Unauthorized",
+            "Content-Type: application/json\r\n",
+            br#"{"code":401,"message":"Invalid API key"}"#.to_vec(),
+        )
+        .await;
+        let provider_401 = EulerStreamProvider::new(
+            euler_base_401,
+            Some(Zeroizing::new("bad_key".to_owned())),
+        )
+        .with_room_resolver_base_url(Some(web_base_401));
+        let err_401 = provider_401.sign_room_url("@g4p_", None).await.unwrap_err();
+        assert!(matches!(err_401, SignerError::AuthFailed(ref msg) if msg.contains("401")));
+
+        // 429 Quota Exceeded -> Transient (with 429 detail)
+        let (web_base_429, _) = spawn_one_shot_http_server(
+            "",
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            web_html.as_bytes().to_vec(),
+        )
+        .await;
+        let (euler_base_429, _) = spawn_one_shot_http_server(
+            "",
+            "429 Too Many Requests",
+            "Content-Type: application/json\r\n",
+            br#"{"code":429,"message":"Rate limit exceeded"}"#.to_vec(),
+        )
+        .await;
+        let provider_429 = EulerStreamProvider::new(
+            euler_base_429,
+            Some(Zeroizing::new("quota_key".to_owned())),
+        )
+        .with_room_resolver_base_url(Some(web_base_429));
+        let err_429 = provider_429.sign_room_url("@g4p_", None).await.unwrap_err();
+        assert!(matches!(err_429, SignerError::Transient(ref msg) if msg.contains("429")));
+    }
+
+    #[tokio::test]
+    async fn custom_signer_generic_http_404_is_not_masked_as_room_offline() {
+        let (url, server) = spawn_one_shot_http_server(
+            "/webcast/fetch",
+            "404 Not Found",
+            "Content-Type: application/json\r\n",
+            br#"{"code":404,"message":"Route /webcast/fetch DNE"}"#.to_vec(),
+        )
+        .await;
+
+        let signer = CustomSignerProvider::new(url, None);
+        let err = signer.sign_room_url("@g4p_", None).await.unwrap_err();
+        let req = server.await.unwrap();
+
+        assert!(req.contains("unique_id=g4p_"));
+        assert!(!req.contains("%40g4p_") && !req.contains("@g4p_"));
+        assert!(!matches!(err, SignerError::RoomOffline(_)));
+        assert!(matches!(
+            err,
+            SignerError::HttpError { status: 404, ref snippet, .. }
+            if snippet.contains("DNE")
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_signer_parses_nested_json_payload_with_tokens() {
         let body = br#"{
             "response": {
-                "signedUrl": "wss://ws.eulerstream.com/?room_id=744000111222",
+                "signedUrl": "wss://ws.custom.local/?room_id=744000111222",
                 "roomId": "744000111222",
                 "cursor": "c_json_1",
                 "ttwid": "ttwid_json_val",
@@ -1220,16 +2172,19 @@ mod tests {
         }"#
         .to_vec();
 
-        let (url, _server) = spawn_one_shot_http_server(
+        let (url, server) = spawn_one_shot_http_server(
+            "/sign",
             "200 OK",
             "Content-Type: application/json\r\n",
             body,
         )
         .await;
 
-        let signer = HttpSignatureProvider::new(url, None);
+        let signer = CustomSignerProvider::new(url, Some(Zeroizing::new("local_key_1".to_owned())));
         let params = signer.sign_room_url("g4p_", None).await.unwrap();
-        assert_eq!(params.ws_url, "wss://ws.eulerstream.com/?room_id=744000111222");
+        let req = server.await.unwrap();
+        assert!(req.to_ascii_lowercase().contains("x-api-key: local_key_1"));
+        assert_eq!(params.ws_url, "wss://ws.custom.local/?room_id=744000111222");
         assert_eq!(params.room_id.as_deref(), Some("744000111222"));
         assert_eq!(params.cursor.as_deref(), Some("c_json_1"));
         let cookie_hdr = params
@@ -1240,49 +2195,5 @@ mod tests {
             .unwrap_or("");
         assert!(cookie_hdr.contains("ttwid=ttwid_json_val"));
         assert!(cookie_hdr.contains("msToken=ms_json_val"));
-    }
-
-    #[tokio::test]
-    async fn web_room_resolver_passes_resolved_room_id_and_cookies_to_signer() {
-        let web_html = r#"<html><script id="SIGI_STATE" type="application/json">{"LiveRoom":{"liveRoomUserInfo":{"liveRoom":{"roomId":"7445556667778889990","status":2}}}}</script></html>"#;
-        let web_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let web_addr = web_listener.local_addr().unwrap();
-        let web_base = format!("http://{web_addr}");
-
-        let web_server = tokio::spawn(async move {
-            let (mut socket, _) = web_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: ttwid=web_ttwid_1; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                web_html.len(),
-                web_html
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
-            req
-        });
-
-        let signer_body = br#"{"ws_url":"wss://push.example/ws","cursor":"c2"}"#.to_vec();
-        let (signer_url, signer_server) = spawn_one_shot_http_server(
-            "200 OK",
-            "Content-Type: application/json\r\n",
-            signer_body,
-        )
-        .await;
-
-        let signer = HttpSignatureProvider::new(signer_url, None)
-            .with_room_resolver_base_url(Some(web_base));
-        let params = signer.sign_room_url("@g4p_", None).await.unwrap();
-
-        let web_req = web_server.await.unwrap();
-        let signer_req = signer_server.await.unwrap();
-
-        assert!(web_req.starts_with("GET /@g4p_/live HTTP/1.1"));
-        assert!(signer_req.contains("room_id=7445556667778889990"));
-        assert!(signer_req.contains("unique_id=g4p_"));
-        assert!(signer_req.to_ascii_lowercase().contains("cookie: ttwid=web_ttwid_1"));
-        assert_eq!(params.room_id.as_deref(), Some("7445556667778889990"));
     }
 }
