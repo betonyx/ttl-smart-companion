@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TTL Smart Companion — Spotify Queue Overlay</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #f8fafc;
+    }
+    #panel {
+      width: 380px;
+      margin: 16px;
+      padding: 16px;
+      border-radius: 12px;
+      background: rgba(12, 14, 18, 0.90);
+      border: 1px solid rgba(48, 209, 88, 0.55);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+    .label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #30d158;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    #np-title {
+      font-size: 18px;
+      font-weight: 700;
+      margin-bottom: 2px;
+    }
+    #np-meta {
+      font-size: 13px;
+      color: #94a3b8;
+      margin-bottom: 12px;
+    }
+    #queue-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .q-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.06);
+      font-size: 13px;
+    }
+    .vip {
+      color: #ffd60a;
+      font-weight: 700;
+      margin-right: 6px;
+    }
+    .req {
+      color: #94a3b8;
+      font-size: 12px;
+      margin-left: 8px;
+    }
+  </style>
+</head>
+<body>
+  <section id="panel" aria-live="polite">
+    <div class="label">Now Playing</div>
+    <div id="np-title">No track queued</div>
+    <div id="np-meta">Type !sr or !rola in chat</div>
+    <div class="label">Up Next</div>
+    <ol id="queue-list"></ol>
+  </section>
+  <script>
+    (function () {
+      const npTitle = document.getElementById("np-title");
+      const npMeta = document.getElementById("np-meta");
+      const listEl = document.getElementById("queue-list");
+
+      function render(state) {
+        const np = state && state.now_playing;
+        if (np) {
+          npTitle.textContent = np.track.title + " — " + np.track.artist;
+          npMeta.textContent = "Requested by " + np.requester_name;
+        } else {
+          npTitle.textContent = "No track queued";
+          npMeta.textContent = "Type !sr or !rola in chat";
+        }
+        listEl.innerHTML = "";
+        const items = (state && state.queue) || [];
+        for (const item of items.slice(0, 6)) {
+          const li = document.createElement("li");
+          li.className = "q-row";
+          const left = document.createElement("span");
+          if (item.is_vip) {
+            const badge = document.createElement("span");
+            badge.className = "vip";
+            badge.textContent = "[VIP]";
+            left.appendChild(badge);
+          }
+          left.appendChild(document.createTextNode(item.track.title + " — " + item.track.artist));
+          const req = document.createElement("span");
+          req.className = "req";
+          req.textContent = item.requester_name;
+          li.appendChild(left);
+          li.appendChild(req);
+          listEl.appendChild(li);
+        }
+      }
+
+      async function refresh() {
+        try {
+          const res = await fetch("/overlays/spotify-queue/queue.json?t=" + Date.now(), { cache: "no-store" });
+          if (res.ok) render(await res.json());
+        } catch (_) {}
+      }
+
+      function connectWs() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(proto + "//" + location.host + "/ws/events?filter=Chat");
+        ws.onmessage = () => setTimeout(refresh, 200);
+        ws.onclose = () => setTimeout(connectWs, 2000);
+      }
+
+      refresh();
+      setInterval(refresh, 3000);
+      connectWs();
+    })();
+  </script>
+</body>
+</html>

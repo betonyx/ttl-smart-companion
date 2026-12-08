@@ -1,4 +1,4 @@
-﻿// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Background Service Worker
+// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Background Service Worker
 // Owns the persistent loopback WebSocket to ws://127.0.0.1:<port>/bridge?token=<token>
 // so Chromium sends Origin: chrome-extension://<id>, bypassing TikTok page CSP.
 //

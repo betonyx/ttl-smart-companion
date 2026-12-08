@@ -171,16 +171,10 @@ pub fn format_mod_confirmation(cmd: &ParsedModCommand) -> Option<String> {
     let target = cmd.target_username.trim_start_matches('@');
     let actor = cmd.actor_username.trim_start_matches('@');
     match cmd.action {
-        ModerationActionKind::Mute => {
-            let dur = cmd
-                .mute_duration
-                .unwrap_or_else(|| TikTokMuteDuration::from_seconds(cmd.duration_sec.unwrap_or(300)));
-            Some(format!(
-                "🔇 @{target} fue silenciado por {} (Motivo: {}) — por @{actor}",
-                dur.human_label(),
-                cmd.reason
-            ))
-        }
+        ModerationActionKind::Mute => Some(format!(
+            "🔇 @{target} fue silenciado en el LIVE (Motivo: {}) — por @{actor}",
+            cmd.reason
+        )),
         ModerationActionKind::Ban => Some(format!(
             "🚫 @{target} fue bloqueado del LIVE (Motivo: {}) — por @{actor}",
             cmd.reason
@@ -249,12 +243,8 @@ pub async fn run_automod_pipeline(
             )
             .await;
         }
-        SpamDecision::Block {
-            reason,
-            mute_duration_sec,
-            ..
-        } => {
-            let normalized_sec = TikTokMuteDuration::from_seconds(mute_duration_sec).as_seconds();
+        SpamDecision::Block { reason, .. } => {
+            let normalized_sec = TikTokMuteDuration::EntireLive.as_seconds();
             let (status, error_detail) = execute_outbound_or_block(
                 ctx.dispatcher,
                 ctx.room_id,
@@ -409,7 +399,9 @@ async fn execute_parsed_mod_command(ctx: &mut PipelineModContext<'_>, cmd: Parse
             target_user_id: cmd.target_user_id.clone(),
             target_username: Some(cmd.target_username.clone()),
             target_nickname,
-            duration_sec: cmd.duration_sec.unwrap_or(300),
+            duration_sec: cmd
+                .duration_sec
+                .unwrap_or_else(|| TikTokMuteDuration::EntireLive.as_seconds()),
         }),
         ModerationActionKind::Unmute => Some(OutboundAction::UnmuteUser {
             target_user_id: cmd.target_user_id.clone(),
@@ -625,7 +617,7 @@ pub(crate) async fn record_and_emit_moderation(
         reason: input.reason.clone(),
         trigger_message_id: input.trigger_message_id,
         status: input.status,
-        error_detail: input.error_detail,
+        error_detail: input.error_detail.clone(),
     };
 
     if source != EventSource::Replay
@@ -647,6 +639,7 @@ pub(crate) async fn record_and_emit_moderation(
             duration_sec: input.duration_sec,
             reason: input.reason,
             status: input.status,
+            error_detail: input.error_detail,
         })),
     );
 
@@ -750,7 +743,7 @@ mod tests {
                 target_user_id: ViewerId::new("778899"),
                 target_username: Some("spammer_x".to_owned()),
                 target_nickname: Some("El Spammer 🔥".to_owned()),
-                duration_sec: 60,
+                duration_sec: 0,
             }
         );
 

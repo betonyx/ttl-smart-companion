@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "spotify-queue",
+  "name": "Spotify Song Request Queue",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Song request queue (!sr / !rola) with track/artist banlists, per-user caps, VIP priority, Spotify Web API integration, and a Now-Playing & Queue OBS overlay.",
+  "entry_command": {
+    "windows": ["spotify-queue.exe"],
+    "linux": ["./spotify-queue"]
+  },
+  "capabilities": [
+    "events:read",
+    "chat:send",
+    "crm:meta_write",
+    "overlay:register"
+  ],
+  "default_subscriptions": ["Chat"],
+  "overlays": [
+    {
+      "id": "now_playing",
+      "path": "index.html",
+      "label": "Spotify Now-Playing & Queue"
+    }
+  ],
+  "locales": [],
+  "settings_schema": [
+    {
+      "key": "max_queue_size",
+      "type": "int",
+      "label": "Max Queue Size",
+      "min": 1,
+      "max": 100,
+      "default": 20
+    },
+    {
+      "key": "per_user_limit",
+      "type": "int",
+      "label": "Max Queued Songs per Viewer",
+      "min": 1,
+      "max": 10,
+      "default": 2
+    },
+    {
+      "key": "vip_bypass",
+      "type": "toggle",
+      "label": "VIP Priority & Cap Bypass",
+      "default": true
+    },
+    {
+      "key": "banlist",
+      "type": "string",
+      "label": "Banned Tracks / Artists (comma-separated)",
+      "default": "rickroll,baby shark"
+    },
+    {
+      "key": "spotify_oauth_token",
+      "type": "secret",
+      "label": "Spotify OAuth Access Token",
+      "description": "Stored securely in OS Keyring / Encrypted Vault; never written to settings.json."
+    }
+  ]
+}

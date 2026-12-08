@@ -1,0 +1,76 @@
+locale = "en-US"
+active_layout = "desktop_moderation"
+overlay_port = 17845
+bridge_port = 17846
+last_room_handle = "@el.betonyx"
+custom_commands = []
+auth_backend = "os_keyring"
+obs_host = "127.0.0.1"
+obs_port = 4455
+obs_auto_connect = false
+tts_default_voice = "en_US-lessac-medium"
+active_profile = "desktop_moderation"
+enabled_addons = []
+vr_hud_mode = false
+
+[crm_auto_tags]
+regular_message_threshold = 20
+regular_session_threshold = 3
+vip_coins_threshold = 500
+troll_strike_threshold = 3
+
+[automod]
+mode = "dry_run"
+flood_window_sec = 10
+flood_max_messages = 5
+word_blacklist = []
+regex_blacklist = []
+block_links = false
+max_caps_ratio = 0.800000011920929
+max_caps_min_len = 12
+max_emoji_count = 10
+default_mute_duration_sec = 300
+
+[moderation]
+mod_whitelist = [
+    "@betonyx",
+    "@el.betonyx",
+]
+allow_tiktok_mods = true
+announce_actions_in_chat = true
+
+[[profiles]]
+id = "desktop_moderation"
+name = "Desktop Moderation"
+layout_name = "desktop_moderation"
+vr_hud_mode = false
+desired_addons = []
+app_aliases = ["competitive_game"]
+obs_scenes = [
+    "Main",
+    "Gaming",
+]
+
+[[profiles]]
+id = "work_music"
+name = "Work & Music"
+layout_name = "work_music"
+vr_hud_mode = false
+desired_addons = []
+app_aliases = ["work_cad"]
+obs_scenes = [
+    "Work",
+    "CoWorking",
+]
+
+[[profiles]]
+id = "vrchat_creator"
+name = "VRChat Creator"
+layout_name = "vrchat_creator"
+vr_hud_mode = true
+desired_addons = ["vrchat-osc"]
+app_aliases = ["vrchat"]
+obs_scenes = [
+    "VR_Main",
+    "VRChat",
+]

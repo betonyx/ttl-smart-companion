@@ -1,0 +1,25 @@
+[audio_aliases.desktop_monitor]
+device_id = ""
+missing_device_policy = "fallback_default"
+
+[audio_aliases.obs_alerts]
+device_id = ""
+missing_device_policy = "fallback_default"
+
+[audio_aliases.vr_headset]
+device_id = ""
+missing_device_policy = "mute"
+
+[app_aliases]
+competitive_game = [
+    "valorant.exe",
+    "cs2.exe",
+    "r5apex.exe",
+]
+vrchat = ["vrchat.exe"]
+work_cad = [
+    "blender.exe",
+    "acad.exe",
+    "revit.exe",
+    "code.exe",
+]

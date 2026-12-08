@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TTL Live Center Browser Bridge",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Zero-config loopback WebSocket bridge for TikTok Live outbound chat, real DOM moderation, and DOM read failover.",
   "permissions": [
     "storage",

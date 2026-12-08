@@ -430,6 +430,7 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                             duration_sec: None,
                             reason: format!("Undid audit {audit_id}"),
                             status: ModerationStatus::Undone,
+                            error_detail: None,
                         })),
                     );
                 }
@@ -554,13 +555,14 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                 .map(|p| p.summary.display_name.trim())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let normalized_dur = duration_sec.map(|s| TikTokMuteDuration::from_seconds(s).as_seconds());
+            let normalized_dur = duration_sec.map(|_| TikTokMuteDuration::EntireLive.as_seconds());
             let outbound = match action {
                 ModerationActionKind::Mute => Some(OutboundAction::MuteUser {
                     target_user_id: target_user_id.clone(),
                     target_username,
                     target_nickname,
-                    duration_sec: normalized_dur.unwrap_or(300),
+                    duration_sec: normalized_dur
+                        .unwrap_or_else(|| TikTokMuteDuration::EntireLive.as_seconds()),
                 }),
                 ModerationActionKind::Unmute => Some(OutboundAction::UnmuteUser {
                     target_user_id: target_user_id.clone(),

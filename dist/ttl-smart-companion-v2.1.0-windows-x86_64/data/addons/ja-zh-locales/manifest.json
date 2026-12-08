@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "id": "ja-zh-locales",
+  "name": "Japanese & Chinese Community Locales",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Reference community language pack adding complete Japanese (ja-JP), Simplified Chinese (zh-CN), and Traditional Chinese (zh-TW) UI translations.",
+  "entry_command": {
+    "windows": [],
+    "linux": []
+  },
+  "capabilities": [
+    "locale:register"
+  ],
+  "default_subscriptions": [],
+  "overlays": [],
+  "locales": [
+    {
+      "locale": "ja-JP",
+      "path": "ja-JP.json"
+    },
+    {
+      "locale": "zh-CN",
+      "path": "zh-CN.json"
+    },
+    {
+      "locale": "zh-TW",
+      "path": "zh-TW.json"
+    }
+  ],
+  "settings_schema": [
+    {
+      "key": "enable_ja_jp",
+      "type": "toggle",
+      "label": "Enable Japanese (ja-JP)",
+      "default": true
+    },
+    {
+      "key": "enable_zh_cn",
+      "type": "toggle",
+      "label": "Enable Simplified Chinese (zh-CN)",
+      "default": true
+    },
+    {
+      "key": "enable_zh_tw",
+      "type": "toggle",
+      "label": "Enable Traditional Chinese (zh-TW)",
+      "default": true
+    }
+  ]
+}

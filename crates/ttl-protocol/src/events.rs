@@ -478,6 +478,9 @@ pub struct ModerationActionEvent {
     pub reason: String,
     /// Execution status.
     pub status: ModerationStatus,
+    /// Optional error message returned by Browser Bridge / transport on failure.
+    #[serde(default)]
+    pub error_detail: Option<String>,
 }
 
 /// Core subsystem emitting a [`SystemHealthEvent`].

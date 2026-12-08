@@ -342,7 +342,7 @@ mod tests {
         let unauth = engine.evaluate_chat(&sample_chat(non_mod, "!m @troll_user 1m spam"), now, now);
         assert!(matches!(unauth.mod_command, ModCommandOutcome::Rejected { .. }));
 
-        // 2. Order A: `@target !m 30s <reason>`
+        // 2. Order A: `@target !m 30s <reason>` (legacy duration token accepted, normalized to EntireLive)
         let order_a = engine.evaluate_chat(
             &sample_chat(whitelisted_mod.clone(), "@troll_user !m 30s spam enlaces"),
             now,
@@ -354,8 +354,8 @@ mod tests {
                 assert_eq!(cmd.target_user_id, ViewerId::new("501"));
                 assert_eq!(cmd.target_username, "troll_user");
                 assert_eq!(cmd.action, ModerationActionKind::Mute);
-                assert_eq!(cmd.duration_sec, Some(30));
-                assert_eq!(cmd.mute_duration, Some(TikTokMuteDuration::Seconds30));
+                assert_eq!(cmd.duration_sec, Some(0));
+                assert_eq!(cmd.mute_duration, Some(TikTokMuteDuration::EntireLive));
                 assert_eq!(cmd.reason, "spam enlaces");
             }
             other => panic!("expected Execute, got {other:?}"),
@@ -377,7 +377,7 @@ mod tests {
             other => panic!("expected Execute, got {other:?}"),
         }
 
-        // 4. Default mute duration is 5m (300s) when omitted.
+        // 4. Default mute duration normalizes to EntireLive (0s) when omitted.
         let default_dur = engine.evaluate_chat(
             &sample_chat(broadcaster.clone(), "!m @troll_user comportamiento"),
             now,
@@ -386,8 +386,8 @@ mod tests {
         match default_dur.mod_command {
             ModCommandOutcome::Execute(cmd) => {
                 assert_eq!(cmd.actor_type, ModerationActorType::StreamerUi);
-                assert_eq!(cmd.duration_sec, Some(300));
-                assert_eq!(cmd.mute_duration, Some(TikTokMuteDuration::Minutes5));
+                assert_eq!(cmd.duration_sec, Some(0));
+                assert_eq!(cmd.mute_duration, Some(TikTokMuteDuration::EntireLive));
                 assert_eq!(cmd.reason, "comportamiento");
             }
             other => panic!("expected Execute, got {other:?}"),

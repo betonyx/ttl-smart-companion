@@ -1,4 +1,4 @@
-﻿// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Popup Controller
+// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Popup Controller
 
 (() => {
   function initPopup() {

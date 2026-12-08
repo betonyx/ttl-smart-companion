@@ -1,10 +1,10 @@
-﻿// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Content Script
+// TTL Smart Companion — MV3 Browser Bridge v2.1.2 Content Script
 // 1. Auto-Pairing via #ttl_port=...&ttl_token=... URL hash
 // 2. TikTok Live (www.tiktok.com/@<handle>/live) & Live Center DOM Controller
 // 3. Failover DOM MutationObserver emitting dom_chat_event to background.js
 
 (() => {
-  const EXTENSION_VERSION = "2.1.1";
+  const EXTENSION_VERSION = "2.1.2";
   const HELLO_POLL_MS = 3000;
   const DOM_DEDUP_LIMIT = 200;
 
@@ -278,15 +278,45 @@
       .toLowerCase();
   }
 
-  function clickElementByText(patterns, root = document) {
-    const candidates = root.querySelectorAll(
-      'button, [role="menuitem"], [role="option"], [role="button"], li, label, span, div'
+  function isInsideChatMessage(el) {
+    return Boolean(
+      el &&
+        typeof el.closest === "function" &&
+        el.closest('[data-e2e="chat-message"], [data-e2e="comment-item"]')
     );
+  }
+
+  function isDialogRenderable(el) {
+    if (!el || !(el instanceof HTMLElement)) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    // Note: Floating-UI TUX dialogs animate in from opacity: 0 over 300ms,
+    // so we check layout + display/visibility without rejecting opacity === "0".
+    return style.visibility !== "hidden" && style.display !== "none";
+  }
+
+  function clickElementByText(patterns, root = document, options = {}) {
+    const selectors =
+      options.selectors ||
+      'button, [role="menuitem"], [role="option"], [role="button"], li, label, span, div';
+    const excludeChatMessages =
+      options.excludeChatMessages !== undefined
+        ? options.excludeChatMessages
+        : root === document;
+    const candidates = root.querySelectorAll(selectors);
     let bestMatch = null;
     let bestLen = Number.POSITIVE_INFINITY;
 
     for (const el of candidates) {
       if (!isVisible(el)) {
+        continue;
+      }
+      if (excludeChatMessages && isInsideChatMessage(el)) {
         continue;
       }
       const txt = (el.textContent || "").trim().toLowerCase();
@@ -308,217 +338,254 @@
     return false;
   }
 
-  function findChatMessageNodes() {
-    const selectors = [
-      '[data-e2e="chat-message"]',
-      '[data-e2e="comment-item"]',
-      '[class*="ChatMessage"]',
-      '[class*="CommentItem"]',
-      '[class*="chat-message"]',
-    ];
-    for (const sel of selectors) {
-      const list = Array.from(document.querySelectorAll(sel));
-      if (list.length > 0) {
-        return list;
-      }
+  function rowOwnerMatches(row, wanted) {
+    if (!wanted) {
+      return false;
     }
-    return [];
+    const ownerEl = row.querySelector('[data-e2e="message-owner-name"]');
+    if (!ownerEl) {
+      return false;
+    }
+    const titleVal = normalizeHandle(ownerEl.getAttribute("title"));
+    const textVal = normalizeHandle(ownerEl.textContent);
+    return (
+      (titleVal.length > 0 && titleVal === wanted) ||
+      (textVal.length > 0 && textVal === wanted)
+    );
   }
 
-  function normalizeNickname(raw) {
-    return String(raw || "").trim().toLowerCase();
-  }
-
-  function rowMatchesTarget(row, wantedHandle, wantedNickname) {
-    const ownerEl =
-      row.querySelector('[data-e2e="message-owner-name"]') ||
-      row.querySelector('[class*="UserName"], [class*="nickname"], [class*="author"]');
-
-    if (ownerEl) {
-      const ownerText = (ownerEl.textContent || "").trim().toLowerCase();
-      const ownerHandle = normalizeHandle(ownerText);
-      if (wantedHandle && (ownerHandle === wantedHandle || ownerText.includes(wantedHandle))) {
-        return true;
-      }
-      if (wantedNickname && (ownerText === wantedNickname || ownerText.includes(wantedNickname))) {
-        return true;
-      }
+  function findLatestRowForUser(targetHandle, targetNickname) {
+    const wantedNickname = normalizeHandle(targetNickname);
+    const wantedHandle = normalizeHandle(targetHandle);
+    if (!wantedNickname && !wantedHandle) {
+      return null;
     }
 
-    if (wantedHandle) {
-      const link = row.querySelector('a[href*="/@"]');
-      if (link) {
-        const href = (link.getAttribute("href") || "").toLowerCase();
-        if (href.includes(`/@${wantedHandle}`)) {
-          return true;
+    const rows = Array.from(document.querySelectorAll('[data-e2e="chat-message"]'));
+    if (rows.length === 0) {
+      return null;
+    }
+
+    // Priority 1: match target_nickname (newest-to-oldest)
+    if (wantedNickname) {
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        if (isVisible(row) && rowOwnerMatches(row, wantedNickname)) {
+          return row;
         }
       }
     }
 
-    // Fallback when [data-e2e="message-owner-name"] is absent in a layout variant.
-    if (!ownerEl) {
-      const rowText = (row.textContent || "").toLowerCase();
-      if (wantedHandle && rowText.includes(wantedHandle)) {
-        return true;
-      }
-      if (wantedNickname && rowText.includes(wantedNickname)) {
-        return true;
+    // Priority 2: match target_user (newest-to-oldest)
+    if (wantedHandle) {
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        if (isVisible(row) && rowOwnerMatches(row, wantedHandle)) {
+          return row;
+        }
       }
     }
 
-    return false;
+    return null;
   }
 
-  function findLatestRowForUser(targetHandle, targetNickname) {
-    const wantedHandle = normalizeHandle(targetHandle);
-    const wantedNickname = normalizeNickname(targetNickname);
-    if (!wantedHandle && !wantedNickname) {
-      return null;
-    }
-
-    const rows = findChatMessageNodes();
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const row = rows[i];
-      if (!isVisible(row)) {
+  function findVisibleTuxMenuDialog() {
+    const dialogs = Array.from(
+      document.querySelectorAll('[data-floating-ui-portal] [role="dialog"]')
+    );
+    for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+      const dialog = dialogs[i];
+      const portal = dialog.closest("[data-floating-ui-portal]");
+      if (portal && portal.hasAttribute("data-floating-ui-inert")) {
         continue;
       }
-      if (rowMatchesTarget(row, wantedHandle, wantedNickname)) {
-        return row;
+      if (!isDialogRenderable(dialog)) {
+        continue;
+      }
+      if (dialog.querySelector(".tux-menu-item")) {
+        return dialog;
       }
     }
     return null;
   }
 
-  function durationPatternsForTikTok(durationSeconds) {
-    const secs = Number(durationSeconds);
-    if (!Number.isFinite(secs) || secs <= 0 || secs > 300) {
-      return [
-        /todo el live/i,
-        /entire live/i,
-        /full live/i,
-        /durante todo/i,
-        /session/i,
-      ];
+  async function waitForTuxMenuDialog(timeoutMs = 600, pollMs = 50) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      const dialog = findVisibleTuxMenuDialog();
+      if (dialog) {
+        return dialog;
+      }
+      await sleep(pollMs);
     }
-    if (secs <= 30) {
-      return [/30\s*(s|sec|seg|second|segundo)/i];
-    }
-    if (secs <= 60) {
-      return [/\b1\s*(m|min|minute|minuto)/i, /60\s*(s|sec|seg)/i];
-    }
-    return [/\b5\s*(m|min|minute|minuto)/i, /300\s*(s|sec|seg)/i];
+    return null;
   }
 
-  async function openUserModerationMenu(targetUser, targetNickname) {
-    const row = findLatestRowForUser(targetUser, targetNickname);
-    if (!row) {
-      const label = normalizeHandle(targetUser) || normalizeNickname(targetNickname) || "unknown";
-      return { ok: false, error: `User @${label} not found in TikTok Live chat feed` };
-    }
-
-    const ownerEl =
-      row.querySelector('[data-e2e="message-owner-name"]') ||
-      row.querySelector('a, button, [role="button"], span') ||
-      row;
-
-    // Trigger hover events on both row and owner element to reveal moderation controls.
-    row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-    row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-    ownerEl.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-    ownerEl.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-    await sleep(180);
-
-    // If TikTok reveals an inline '...' / More button on hover, click it; otherwise click the owner name.
-    const inlineMoreBtn = row.querySelector(
-      'button[aria-label*="More" i], button[aria-label*="Más" i], [data-e2e*="more"], [role="button"][aria-label*="More" i]'
+  function clickConfirmationModalIfPresent(excludeDialog) {
+    const confirmPatterns = [
+      /\bconfirmar\b/i,
+      /\bconfirm\b/i,
+      /\bsilenciar\b/i,
+      /\bbloquear\b/i,
+      /\bblock\b/i,
+      /\bmute\b/i,
+    ];
+    const dialogs = Array.from(
+      document.querySelectorAll('[data-floating-ui-portal] [role="dialog"]')
     );
-    if (isVisible(inlineMoreBtn)) {
-      inlineMoreBtn.click();
-      await sleep(280);
-    } else {
-      ownerEl.click();
-      await sleep(300);
-      const afterClickMoreBtn = row.querySelector(
-        'button[aria-label*="More" i], button[aria-label*="Más" i], [data-e2e*="more"]'
+    for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+      const dialog = dialogs[i];
+      if (dialog === excludeDialog) {
+        continue;
+      }
+      const portal = dialog.closest("[data-floating-ui-portal]");
+      if (portal && portal.hasAttribute("data-floating-ui-inert")) {
+        continue;
+      }
+      if (!isDialogRenderable(dialog)) {
+        continue;
+      }
+      // Skip menu dialogs; only target confirmation modals
+      if (dialog.querySelector(".tux-menu-item")) {
+        continue;
+      }
+      const buttons = dialog.querySelectorAll(
+        'button, [role="button"], [data-testid="tux-web-interaction-container"]'
       );
-      if (isVisible(afterClickMoreBtn)) {
-        afterClickMoreBtn.click();
-        await sleep(250);
+      for (const btn of buttons) {
+        if (!isDialogRenderable(btn)) {
+          continue;
+        }
+        const txt = (btn.textContent || "").trim().toLowerCase();
+        if (txt && txt.length <= 48 && confirmPatterns.some((pat) => pat.test(txt))) {
+          btn.click();
+          return true;
+        }
       }
     }
-
-    return { ok: true, row };
+    return false;
   }
 
-  async function executeMute(targetUser, targetNickname, durationSeconds) {
-    const opened = await openUserModerationMenu(targetUser, targetNickname);
+  async function openRowActionMenu(targetUser, targetNickname) {
+    // 1. Locate target user's [data-e2e="chat-message"] row (newest-to-oldest)
+    const row = findLatestRowForUser(targetUser, targetNickname);
+    if (!row) {
+      return { ok: false, error: "USER_ROW_NOT_FOUND" };
+    }
+
+    // 2. Reveal & click [data-e2e="more-action-button"] directly on the row
+    const moreBtn = row.querySelector('[data-e2e="more-action-button"]');
+    if (!moreBtn) {
+      return { ok: false, error: "MORE_BUTTON_NOT_FOUND" };
+    }
+
+    row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    row.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    await sleep(120);
+
+    if (
+      isVisible(moreBtn) &&
+      !moreBtn.classList.contains("invisible") &&
+      !moreBtn.classList.contains("pointer-events-none")
+    ) {
+      moreBtn.click();
+    } else {
+      moreBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    }
+
+    // 3. Poll up to 600ms (every 50ms) for [data-floating-ui-portal] [role="dialog"] with .tux-menu-item
+    const dialog = await waitForTuxMenuDialog(600, 50);
+    if (!dialog) {
+      return { ok: false, error: "MENU_DIALOG_NOT_OPENED" };
+    }
+
+    return { ok: true, row, dialog };
+  }
+
+  function clickTuxMenuItem(dialog, matcher) {
+    const items = Array.from(dialog.querySelectorAll(".tux-menu-item"));
+    for (const item of items) {
+      const txt = (item.textContent || "").trim().toLowerCase();
+      if (!txt) {
+        continue;
+      }
+      if (matcher(txt)) {
+        const target =
+          item.querySelector('[data-testid="tux-web-interaction-container"]') || item;
+        target.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function executeMute(targetUser, targetNickname) {
+    const opened = await openRowActionMenu(targetUser, targetNickname);
     if (!opened.ok) {
       return opened;
     }
 
-    const clickedMute = clickElementByText([/^mute$/i, /^silenciar$/i, /\bmute\b/i, /\bsilenciar\b/i]);
-    if (!clickedMute) {
-      return {
-        ok: false,
-        error: `Mute/Silenciar option not found in menu for @${normalizeHandle(targetUser)}`,
-      };
+    const clicked = clickTuxMenuItem(opened.dialog, (txt) => {
+      if (txt.includes("unmute") || txt.includes("desilenciar")) {
+        return false;
+      }
+      return txt.includes("silenciar - live completo") || txt.includes("silenciar") || txt.includes("mute");
+    });
+    if (!clicked) {
+      return { ok: false, error: "ACTION_BUTTON_NOT_FOUND" };
     }
-    await sleep(300);
 
-    const durPatterns = durationPatternsForTikTok(durationSeconds);
-    clickElementByText(durPatterns);
     await sleep(200);
-
-    // Confirm button if TikTok presents a confirmation dialog
-    clickElementByText([/^confirm$/i, /^confirmar$/i, /^mute$/i, /^silenciar$/i, /^ok$/i]);
-    await sleep(200);
+    if (clickConfirmationModalIfPresent(opened.dialog)) {
+      await sleep(150);
+    }
 
     return { ok: true };
   }
 
   async function executeBan(targetUser, targetNickname) {
-    const opened = await openUserModerationMenu(targetUser, targetNickname);
+    const opened = await openRowActionMenu(targetUser, targetNickname);
     if (!opened.ok) {
       return opened;
     }
 
-    const clickedBlock = clickElementByText([
-      /^block$/i,
-      /^bloquear$/i,
-      /^ban$/i,
-      /\bblock\b/i,
-      /\bbloquear\b/i,
-    ]);
-    if (!clickedBlock) {
-      return {
-        ok: false,
-        error: `Block/Bloquear option not found in menu for @${normalizeHandle(targetUser)}`,
-      };
+    const clicked = clickTuxMenuItem(opened.dialog, (txt) => {
+      if (txt.includes("unblock") || txt.includes("desbloquear")) {
+        return false;
+      }
+      return txt.includes("bloquear") || txt.includes("block");
+    });
+    if (!clicked) {
+      return { ok: false, error: "ACTION_BUTTON_NOT_FOUND" };
     }
-    await sleep(300);
 
-    clickElementByText([/^confirm$/i, /^confirmar$/i, /^block$/i, /^bloquear$/i, /^ok$/i]);
     await sleep(200);
+    if (clickConfirmationModalIfPresent(opened.dialog)) {
+      await sleep(150);
+    }
 
     return { ok: true };
   }
 
   async function executeLiftSanction(action, targetUser, targetNickname) {
     const wanted = normalizeHandle(targetUser);
-    const wantedNick = normalizeNickname(targetNickname);
+    const wantedNick = normalizeHandle(targetNickname);
     if (!wanted && !wantedNick) {
-      return { ok: false, error: "Missing target_user" };
+      return { ok: false, error: "USER_ROW_NOT_FOUND" };
     }
 
-    // Attempt 1: Directly via user row popover if still visible in feed
-    const opened = await openUserModerationMenu(wanted, targetNickname);
+    // Attempt 1: Directly via row action menu if still visible in feed
+    const opened = await openRowActionMenu(wanted, targetNickname);
     if (opened.ok) {
-      const patterns = action === "unmute"
-        ? [/unmute/i, /desilenciar/i, /quitar silencio/i]
-        : [/unblock/i, /unban/i, /desbloquear/i];
-      if (clickElementByText(patterns)) {
+      const clicked = clickTuxMenuItem(opened.dialog, (txt) =>
+        action === "unmute"
+          ? txt.includes("desilenciar") || txt.includes("quitar silencio") || txt.includes("unmute")
+          : txt.includes("desbloquear") || txt.includes("unblock") || txt.includes("unban")
+      );
+      if (clicked) {
         await sleep(200);
-        clickElementByText([/^confirm$/i, /^confirmar$/i, /^ok$/i]);
+        clickConfirmationModalIfPresent(opened.dialog);
         return { ok: true };
       }
     }
@@ -531,7 +598,7 @@
       await sleep(400);
       const allItems = document.querySelectorAll("li, tr, [role='listitem'], div");
       for (const item of allItems) {
-        if (!isVisible(item)) {
+        if (!isVisible(item) || isInsideChatMessage(item)) {
           continue;
         }
         const txt = (item.textContent || "").toLowerCase();
@@ -551,7 +618,7 @@
 
     return {
       ok: false,
-      error: `Could not locate ${action} control for @${wanted || wantedNick}`,
+      error: !opened.ok ? opened.error : "ACTION_BUTTON_NOT_FOUND",
     };
   }
 
@@ -561,39 +628,20 @@
       return { ok: false, error: "Pin text is empty" };
     }
 
-    const sendRes = await executeSendChat(cleanText);
+    // TikTok Web has no native Pin button in the comment menu; send pinned announcement directly.
+    const sendRes = await executeSendChat(`📌 ${cleanText}`);
     if (!sendRes.ok) {
       return sendRes;
     }
-    await sleep(600);
 
-    const rows = findChatMessageNodes();
-    const lowerTarget = cleanText.toLowerCase();
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const row = rows[i];
-      if (!isVisible(row)) {
-        continue;
-      }
-      if ((row.textContent || "").toLowerCase().includes(lowerTarget)) {
-        row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-        row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-        row.click();
-        await sleep(250);
-        if (clickElementByText([/^pin$/i, /^fijar$/i, /pin comment/i, /fijar comentario/i])) {
-          await sleep(200);
-          return { ok: true };
-        }
-      }
-    }
-
-    return { ok: false, error: "Posted comment, but Pin/Fijar button was not found" };
+    return { ok: true };
   }
 
   async function handleModAction(cmd) {
     const action = String(cmd.action || "").toLowerCase();
     switch (action) {
       case "mute":
-        return executeMute(cmd.target_user, cmd.target_nickname, cmd.duration_seconds);
+        return executeMute(cmd.target_user, cmd.target_nickname);
       case "ban":
         return executeBan(cmd.target_user, cmd.target_nickname);
       case "unmute":

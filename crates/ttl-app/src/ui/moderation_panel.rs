@@ -4,7 +4,7 @@ use egui::{Color32, FontId, RichText, ScrollArea, Ui};
 use ttl_core::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, list_session_files};
 use ttl_protocol::{
     AutoModMode, CircuitBreakerState, CoreCommand, CustomCommandConfig, HealthSeverity,
-    ModerationActionKind, ModerationStatus, StorageMode, SyntheticEventKind, TikTokMuteDuration,
+    ModerationActionKind, ModerationStatus, StorageMode, SyntheticEventKind,
 };
 
 use crate::app::{TtlTabViewer, UiAction};
@@ -55,32 +55,6 @@ impl TtlTabViewer<'_> {
                         } else {
                             AutoModMode::DryRun
                         };
-                        self.actions
-                            .push(UiAction::ApplyAutoModConfig(Box::new(updated)));
-                    }
-
-                    ui.separator();
-
-                    // Default AutoMod Mute Duration (TikTok 4 official intervals)
-                    let mut selected_dur =
-                        TikTokMuteDuration::from_seconds(self.config.automod.default_mute_duration_sec);
-                    let prev_dur = selected_dur;
-                    ui.label(
-                        RichText::new(format!("{}:", self.i18n.t("mod.default_mute_duration")))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    egui::ComboBox::from_id_salt("automod_default_mute_dur")
-                        .width(110.0)
-                        .selected_text(selected_dur.human_label())
-                        .show_ui(ui, |ui| {
-                            for dur in TikTokMuteDuration::ALL {
-                                ui.selectable_value(&mut selected_dur, dur, dur.human_label());
-                            }
-                        });
-                    if selected_dur != prev_dur {
-                        let mut updated = self.config.automod.clone();
-                        updated.default_mute_duration_sec = selected_dur.as_seconds();
                         self.actions
                             .push(UiAction::ApplyAutoModConfig(Box::new(updated)));
                     }
@@ -160,10 +134,10 @@ impl TtlTabViewer<'_> {
                             ModerationStatus::Failed => theme::ACCENT_ALERT,
                         };
                         let status_str = match entry.status {
-                            ModerationStatus::Applied => "applied",
-                            ModerationStatus::DryRun => "dry_run",
-                            ModerationStatus::Undone => "undone",
-                            ModerationStatus::Failed => "failed",
+                            ModerationStatus::Applied => "APPLIED",
+                            ModerationStatus::DryRun => "DRY_RUN",
+                            ModerationStatus::Undone => "UNDONE",
+                            ModerationStatus::Failed => "FAILED",
                         };
                         let action_str = match entry.action {
                             ModerationActionKind::Mute => "MUTE",
@@ -175,10 +149,11 @@ impl TtlTabViewer<'_> {
                             ModerationActionKind::Flag => "FLAG",
                             ModerationActionKind::DryRun => "DRY_RUN",
                         };
-                        let dur_text = entry
-                            .duration_sec
-                            .map(|s| format!(" {}", TikTokMuteDuration::from_seconds(s).human_label()))
-                            .unwrap_or_default();
+                        let dur_text = if entry.action == ModerationActionKind::Mute {
+                            " (LIVE completo)"
+                        } else {
+                            ""
+                        };
 
                         egui::Frame::group(ui.style())
                             .fill(theme::PANEL_BG)
@@ -200,6 +175,20 @@ impl TtlTabViewer<'_> {
                                             .strong()
                                             .color(status_color),
                                     );
+                                    if entry.status == ModerationStatus::Failed
+                                        && let Some(err) = entry
+                                            .error_detail
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                    {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .monospace()
+                                                .small()
+                                                .color(theme::ACCENT_ALERT),
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(format!("{action_str}{dur_text}"))
                                             .monospace()

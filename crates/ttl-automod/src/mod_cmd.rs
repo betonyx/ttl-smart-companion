@@ -385,19 +385,15 @@ pub fn parse_mod_command(
         .map(|(_, tok)| *tok)
         .collect();
 
-    // Parse optional mute duration token & trailing reason text.
+    // Accept optional legacy mute duration tokens (30s/1m/5m/live) without failing,
+    // normalizing TikTok Web mute to full-LIVE ("Silenciar - LIVE completo").
     let (mute_duration, duration_sec, reason_tokens) = if action == ModerationActionKind::Mute {
-        if let Some((first, rest)) = arg_tokens.split_first() {
-            if let Some(parsed) = TikTokMuteDuration::parse_token(first) {
-                (Some(parsed), Some(parsed.as_seconds()), rest)
-            } else {
-                let default_dur = TikTokMuteDuration::Minutes5;
-                (Some(default_dur), Some(default_dur.as_seconds()), arg_tokens.as_slice())
-            }
-        } else {
-            let default_dur = TikTokMuteDuration::Minutes5;
-            (Some(default_dur), Some(default_dur.as_seconds()), arg_tokens.as_slice())
-        }
+        let rest = match arg_tokens.split_first() {
+            Some((first, tail)) if TikTokMuteDuration::parse_token(first).is_some() => tail,
+            _ => arg_tokens.as_slice(),
+        };
+        let web_mute = TikTokMuteDuration::EntireLive;
+        (Some(web_mute), Some(web_mute.as_seconds()), rest)
     } else {
         (None, None, arg_tokens.as_slice())
     };

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TTL Smart Companion — Local Economy Leaderboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #f8fafc;
+    }
+    #card {
+      width: 340px;
+      margin: 16px;
+      padding: 16px;
+      border-radius: 12px;
+      background: rgba(12, 14, 18, 0.88);
+      border: 1px solid rgba(255, 214, 10, 0.45);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+    h1 {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #ffd60a;
+      margin-bottom: 10px;
+    }
+    #rows {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.06);
+      font-size: 14px;
+    }
+    .rank { color: #94a3b8; width: 24px; font-variant-numeric: tabular-nums; }
+    .name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pts { font-weight: 700; color: #30d158; font-variant-numeric: tabular-nums; }
+    .empty { color: #94a3b8; font-size: 13px; padding: 6px 0; }
+  </style>
+</head>
+<body>
+  <section id="card" aria-live="polite">
+    <h1>Top Viewers</h1>
+    <ol id="rows"><li class="empty">Waiting for viewer activity...</li></ol>
+  </section>
+  <script>
+    (function () {
+      const rowsEl = document.getElementById("rows");
+
+      function render(data) {
+        rowsEl.innerHTML = "";
+        const entries = (data && data.entries) || [];
+        const unit = (data && data.currency_name) || "pts";
+        if (entries.length === 0) {
+          const li = document.createElement("li");
+          li.className = "empty";
+          li.textContent = "Waiting for viewer activity...";
+          rowsEl.appendChild(li);
+          return;
+        }
+        for (const item of entries) {
+          const li = document.createElement("li");
+          li.className = "row";
+          const rank = document.createElement("span");
+          rank.className = "rank";
+          rank.textContent = "#" + item.rank;
+          const name = document.createElement("span");
+          name.className = "name";
+          name.textContent = item.display_name || item.username;
+          const pts = document.createElement("span");
+          pts.className = "pts";
+          pts.textContent = item.points + " " + unit;
+          li.appendChild(rank);
+          li.appendChild(name);
+          li.appendChild(pts);
+          rowsEl.appendChild(li);
+        }
+      }
+
+      async function refresh() {
+        try {
+          const res = await fetch("/overlays/local-economy/leaderboard.json?t=" + Date.now(), { cache: "no-store" });
+          if (res.ok) render(await res.json());
+        } catch (_) {}
+      }
+
+      function connectWs() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(proto + "//" + location.host + "/ws/events?filter=Chat,Gift,LikeBatch");
+        ws.onmessage = () => setTimeout(refresh, 150);
+        ws.onclose = () => setTimeout(connectWs, 2000);
+      }
+
+      refresh();
+      setInterval(refresh, 3000);
+      connectWs();
+    })();
+  </script>
+</body>
+</html>

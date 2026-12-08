@@ -175,6 +175,9 @@ impl UiSharedState {
                     .find(|e| e.audit_id == mod_act.audit_id)
                 {
                     existing.status = mod_act.status;
+                    if mod_act.error_detail.is_some() {
+                        existing.error_detail = mod_act.error_detail.clone();
+                    }
                 } else {
                     self.mod_audit_entries.insert(
                         0,
@@ -190,7 +193,7 @@ impl UiSharedState {
                             reason: mod_act.reason.clone(),
                             trigger_message_id: None,
                             status: mod_act.status,
-                            error_detail: None,
+                            error_detail: mod_act.error_detail.clone(),
                         },
                     );
                     self.mod_audit_entries.truncate(MAX_MOD_AUDIT_ENTRIES);

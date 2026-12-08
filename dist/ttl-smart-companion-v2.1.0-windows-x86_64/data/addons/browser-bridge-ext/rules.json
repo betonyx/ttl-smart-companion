@@ -1,0 +1,77 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "regexFilter": "^https?://.*\\.(flv|m3u8|ts|mp4)(\\?.*)?$",
+      "initiatorDomains": [
+        "www.tiktok.com",
+        "livecenter.tiktok.com"
+      ],
+      "resourceTypes": [
+        "media",
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "regexFilter": "^https?://.*(pull-flv|pull-hls|pull-cmaf|tiktokcdn\\.com/stage/).*$",
+      "initiatorDomains": [
+        "www.tiktok.com",
+        "livecenter.tiktok.com"
+      ],
+      "resourceTypes": [
+        "media",
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "regexFilter": "^https?://.*(\\.svga|\\.lottie|webcast-va\\.tiktokcdn\\.com/img/maliva/webcast-va/resource).*$",
+      "initiatorDomains": [
+        "www.tiktok.com",
+        "livecenter.tiktok.com"
+      ],
+      "resourceTypes": [
+        "image",
+        "media",
+        "xmlhttprequest",
+        "other"
+      ]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "regexFilter": "^https?://p[0-9]+-[a-z0-9-]+\\.tiktokcdn.*avt.*$",
+      "initiatorDomains": [
+        "www.tiktok.com",
+        "livecenter.tiktok.com"
+      ],
+      "resourceTypes": [
+        "image"
+      ]
+    }
+  }
+]
