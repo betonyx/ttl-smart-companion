@@ -1,11 +1,122 @@
 //! Canonical AutoMod, custom command, moderation audit, circuit breaker, and
-//! authenticated session protocol types shared across all headless crates and UI.
+//! Live Center Browser Bridge protocol types shared across all headless crates and UI.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::events::{ModerationActionKind, ModerationActorType, ModerationStatus, ViewerId};
+
+/// TikTok Live's 4 official discrete mute duration intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TikTokMuteDuration {
+    /// 30 seconds (`30`).
+    Seconds30,
+    /// 1 minute (`60`).
+    Minute1,
+    /// 5 minutes (`300`, default).
+    #[default]
+    Minutes5,
+    /// Entire LIVE session (`0`).
+    EntireLive,
+}
+
+impl TikTokMuteDuration {
+    /// All 4 supported TikTok mute durations in ascending order.
+    pub const ALL: [Self; 4] = [
+        Self::Seconds30,
+        Self::Minute1,
+        Self::Minutes5,
+        Self::EntireLive,
+    ];
+
+    /// Returns the numeric duration in seconds (`30`, `60`, `300`, or `0` for Entire LIVE).
+    #[must_use]
+    pub const fn as_seconds(self) -> u32 {
+        match self {
+            Self::Seconds30 => 30,
+            Self::Minute1 => 60,
+            Self::Minutes5 => 300,
+            Self::EntireLive => 0,
+        }
+    }
+
+    /// Returns the signed duration sent over the Browser Bridge JSON wire (`0` = Entire LIVE).
+    #[must_use]
+    pub const fn as_bridge_seconds(self) -> i32 {
+        match self {
+            Self::Seconds30 => 30,
+            Self::Minute1 => 60,
+            Self::Minutes5 => 300,
+            Self::EntireLive => 0,
+        }
+    }
+
+    /// Returns the human-readable Spanish label used in public chat confirmations and UI.
+    #[must_use]
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::Seconds30 => "30s",
+            Self::Minute1 => "1 min",
+            Self::Minutes5 => "5 min",
+            Self::EntireLive => "todo el LIVE",
+        }
+    }
+
+    /// Normalizes an arbitrary duration in seconds to the closest official TikTok interval.
+    ///
+    /// - `0` -> `EntireLive`
+    /// - `1..=30` -> `Seconds30` (`30s`)
+    /// - `31..=60` -> `Minute1` (`1 min`)
+    /// - `61..=300` -> `Minutes5` (`5 min`)
+    /// - `> 300` -> `EntireLive` (`todo el LIVE`)
+    #[must_use]
+    pub const fn from_seconds(secs: u32) -> Self {
+        match secs {
+            0 => Self::EntireLive,
+            1..=30 => Self::Seconds30,
+            31..=60 => Self::Minute1,
+            61..=300 => Self::Minutes5,
+            _ => Self::EntireLive,
+        }
+    }
+
+    /// Parses a chat command duration token (`30`, `30s`, `1`, `1m`, `5`, `5m`,
+    /// `live`, `all`, `perma`, `todo`, or arbitrary `<N>s`/`<N>m`).
+    #[must_use]
+    pub fn parse_token(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        match lower.as_str() {
+            "30" | "30s" | "30sec" | "30seg" => Some(Self::Seconds30),
+            "1" | "1m" | "1min" | "60" | "60s" => Some(Self::Minute1),
+            "5" | "5m" | "5min" | "300" | "300s" => Some(Self::Minutes5),
+            "live" | "all" | "perma" | "perm" | "todo" | "session" | "entire" | "0" | "-1" => {
+                Some(Self::EntireLive)
+            }
+            _ => {
+                if let Some(sec_str) = lower.strip_suffix('s')
+                    && let Ok(secs) = sec_str.parse::<u32>()
+                {
+                    return Some(Self::from_seconds(secs));
+                }
+                if let Some(min_str) = lower.strip_suffix('m')
+                    && let Ok(mins) = min_str.parse::<u32>()
+                {
+                    return Some(Self::from_seconds(mins.saturating_mul(60)));
+                }
+                if let Ok(num) = lower.parse::<u32>() {
+                    // Bare numbers other than 30/60/300 are interpreted as minutes (e.g. `10` -> >300s -> EntireLive).
+                    return Some(Self::from_seconds(num.saturating_mul(60)));
+                }
+                None
+            }
+        }
+    }
+}
 
 /// Enforcement mode for the local AutoMod anti-spam engine (SRS Section 4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -51,7 +162,8 @@ pub struct AutoModConfig {
     pub max_caps_min_len: usize,
     /// Maximum emoji / symbol count per message (`0` disables emoji spam check).
     pub max_emoji_count: usize,
-    /// Default mute duration in seconds when AutoMod blocks a message in `Enforce` mode.
+    /// Default mute duration in seconds (`30`, `60`, `300`, or `0` for Entire LIVE)
+    /// when AutoMod blocks a message in `Enforce` mode.
     pub default_mute_duration_sec: u32,
 }
 
@@ -68,6 +180,29 @@ impl Default for AutoModConfig {
             max_caps_min_len: 12,
             max_emoji_count: 10,
             default_mute_duration_sec: 300,
+        }
+    }
+}
+
+/// Portable moderator whitelist & Live Center command settings stored in `./data/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModerationConfig {
+    /// List of `@username` handles authorized to issue chat moderation commands (`!m`, `!b`, `!unmute`, `!unban`, `!pin`)
+    /// and protected from being targeted by moderation actions.
+    pub mod_whitelist: Vec<String>,
+    /// Whether TikTok badge moderators (`is_tiktok_mod == true`) are also authorized for chat mod commands.
+    pub allow_tiktok_mods: bool,
+    /// Whether to automatically post public chat confirmations via Live Center after successful mod actions.
+    pub announce_actions_in_chat: bool,
+}
+
+impl Default for ModerationConfig {
+    fn default() -> Self {
+        Self {
+            mod_whitelist: Vec::new(),
+            allow_tiktok_mods: true,
+            announce_actions_in_chat: true,
         }
     }
 }
@@ -117,7 +252,7 @@ pub struct ModerationAuditEntry {
     pub target_user_id: ViewerId,
     /// Kind of moderation action.
     pub action: ModerationActionKind,
-    /// Optional duration in seconds for timed actions (e.g. mute).
+    /// Optional duration in seconds for timed actions (`30`, `60`, `300`, or `0` for Entire LIVE).
     pub duration_sec: Option<u32>,
     /// Human-readable reason for the action.
     pub reason: String,
@@ -129,7 +264,7 @@ pub struct ModerationAuditEntry {
     pub error_detail: Option<String>,
 }
 
-/// Credential storage backend selection (SRS `R.02`, Section 4.4).
+/// Credential storage backend selection for OBS & addon secrets (SRS `R.02`, Section 4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthBackend {
@@ -151,57 +286,22 @@ impl AuthBackend {
     }
 }
 
-/// TikTok Live connection / signature provider mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TikTokSignerMode {
-    /// Zero-dependency direct local mode: resolves `room_id` + cookies from TikTok web
-    /// and connects directly to TikTok Webcast without any third-party signer.
-    #[default]
-    DirectLocal,
-    /// EulerStream API (`https://api.eulerstream.com/webcast/fetch`)
-    /// with optional `x-api-key` authentication.
-    EulerStream,
-    /// User-defined custom or self-hosted signer endpoint URL with optional `x-api-key`.
-    CustomSigner,
-    /// Optional local Python bridge (`TikTokLive>=7.0.0`) supervised child process.
-    PythonBridge,
-}
-
-impl TikTokSignerMode {
-    /// Returns the canonical lowercase string label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DirectLocal => "direct_local",
-            Self::EulerStream => "euler_stream",
-            Self::CustomSigner => "custom_signer",
-            Self::PythonBridge => "python_bridge",
-        }
-    }
-}
-
-/// Active TikTok session capability mode exposed to UI status indicators (SRS `R.01`).
+/// Active TikTok outbound capability mode exposed to UI status indicators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AuthSessionMode {
-    /// Default unauthenticated ingestion with zero outbound write capabilities.
+    /// Default read-only ingestion with zero outbound write capabilities.
     #[default]
     ReadOnly,
-    /// Explicit opt-in authenticated session with gated outbound actions.
-    Authenticated {
-        /// Credential backend supplying session cookies.
-        backend: AuthBackend,
-    },
-    /// Outbound chat and moderation routed through the connected local Browser Bridge MV3 extension.
+    /// Outbound chat and moderation routed through the connected local Live Center Browser Bridge extension.
     BrowserBridge,
 }
 
 impl AuthSessionMode {
-    /// Returns `true` when outbound actions are enabled (Browser Bridge or authenticated session).
+    /// Returns `true` when outbound actions are enabled via the Live Center Browser Bridge.
     #[must_use]
     pub const fn is_authenticated(self) -> bool {
-        matches!(self, Self::Authenticated { .. } | Self::BrowserBridge)
+        matches!(self, Self::BrowserBridge)
     }
 
     /// Returns `true` when the local Browser Bridge extension is the active outbound transport.
@@ -260,26 +360,85 @@ pub enum OutboundAction {
         /// `true` for moderator/streamer priority replies (protected from non-mod overflow drop).
         is_mod_priority: bool,
     },
-    /// Pin a comment in the active live room.
+    /// Post and/or pin a comment in the active Live Center session.
     PinComment {
-        /// Platform message identifier to pin.
-        message_id: String,
+        /// Message text or platform message identifier to pin.
+        text: String,
     },
-    /// Temporarily mute a viewer by immutable `user_id`.
+    /// Mute a viewer for one of TikTok's discrete intervals (`30`, `60`, `300`, or `0` for Entire LIVE).
     MuteUser {
         /// Immutable target viewer ID.
         target_user_id: ViewerId,
-        /// Mute duration in seconds.
+        /// Optional `@username` handle used by DOM automation.
+        #[serde(default)]
+        target_username: Option<String>,
+        /// Optional viewer display nickname from CRM for DOM matching.
+        #[serde(default)]
+        target_nickname: Option<String>,
+        /// Mute duration in seconds (`30`, `60`, `300`, or `0` for Entire LIVE).
         duration_sec: u32,
     },
-    /// Remove an active mute for a viewer by immutable `user_id`.
+    /// Remove an active mute for a viewer.
     UnmuteUser {
         /// Immutable target viewer ID.
         target_user_id: ViewerId,
+        /// Optional `@username` handle used by DOM automation.
+        #[serde(default)]
+        target_username: Option<String>,
+        /// Optional viewer display nickname from CRM for DOM matching.
+        #[serde(default)]
+        target_nickname: Option<String>,
     },
-    /// Permanently ban a viewer from the live room by immutable `user_id`.
+    /// Permanently ban/block a viewer from the live room.
     BanUser {
         /// Immutable target viewer ID.
         target_user_id: ViewerId,
+        /// Optional `@username` handle used by DOM automation.
+        #[serde(default)]
+        target_username: Option<String>,
+        /// Optional viewer display nickname from CRM for DOM matching.
+        #[serde(default)]
+        target_nickname: Option<String>,
     },
+    /// Remove a prior ban/block for a viewer.
+    UnbanUser {
+        /// Immutable target viewer ID.
+        target_user_id: ViewerId,
+        /// Optional `@username` handle used by DOM automation.
+        #[serde(default)]
+        target_username: Option<String>,
+        /// Optional viewer display nickname from CRM for DOM matching.
+        #[serde(default)]
+        target_nickname: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_duration_normalization_covers_all_tiktok_intervals() {
+        assert_eq!(TikTokMuteDuration::from_seconds(1), TikTokMuteDuration::Seconds30);
+        assert_eq!(TikTokMuteDuration::from_seconds(30), TikTokMuteDuration::Seconds30);
+        assert_eq!(TikTokMuteDuration::from_seconds(31), TikTokMuteDuration::Minute1);
+        assert_eq!(TikTokMuteDuration::from_seconds(60), TikTokMuteDuration::Minute1);
+        assert_eq!(TikTokMuteDuration::from_seconds(61), TikTokMuteDuration::Minutes5);
+        assert_eq!(TikTokMuteDuration::from_seconds(300), TikTokMuteDuration::Minutes5);
+        assert_eq!(TikTokMuteDuration::from_seconds(301), TikTokMuteDuration::EntireLive);
+        assert_eq!(TikTokMuteDuration::from_seconds(0), TikTokMuteDuration::EntireLive);
+
+        assert_eq!(TikTokMuteDuration::parse_token("30"), Some(TikTokMuteDuration::Seconds30));
+        assert_eq!(TikTokMuteDuration::parse_token("30s"), Some(TikTokMuteDuration::Seconds30));
+        assert_eq!(TikTokMuteDuration::parse_token("1"), Some(TikTokMuteDuration::Minute1));
+        assert_eq!(TikTokMuteDuration::parse_token("1m"), Some(TikTokMuteDuration::Minute1));
+        assert_eq!(TikTokMuteDuration::parse_token("5"), Some(TikTokMuteDuration::Minutes5));
+        assert_eq!(TikTokMuteDuration::parse_token("5m"), Some(TikTokMuteDuration::Minutes5));
+        assert_eq!(TikTokMuteDuration::parse_token("live"), Some(TikTokMuteDuration::EntireLive));
+        assert_eq!(TikTokMuteDuration::parse_token("all"), Some(TikTokMuteDuration::EntireLive));
+        assert_eq!(TikTokMuteDuration::parse_token("perma"), Some(TikTokMuteDuration::EntireLive));
+        assert_eq!(TikTokMuteDuration::parse_token("todo"), Some(TikTokMuteDuration::EntireLive));
+        assert_eq!(TikTokMuteDuration::parse_token("10m"), Some(TikTokMuteDuration::EntireLive));
+        assert_eq!(TikTokMuteDuration::parse_token("invalid"), None);
+    }
 }

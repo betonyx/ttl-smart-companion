@@ -1,9 +1,10 @@
-//! Live ingestion provider builders, Stage 6 rule-action dispatch, and
-//! microkernel snapshot synchronization helpers.
+//! PythonBridge script resolution, DOM-failover chat deduplication, Stage 6 rule-action
+//! dispatch, and microkernel snapshot synchronization helpers.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -12,44 +13,67 @@ use ttl_addons::AddonSupervisorHandle;
 use ttl_audio::AudioTtsHandle;
 use ttl_protocol::{
     CircuitBreakerState, CoreEvent, EventSource, HealthSeverity, HealthSubsystem, ObsCommand,
-    ProfileStateSnapshot, RuleAction, RuleExecutionRecord, SystemHealthEvent, TikTokSignerMode,
+    ProfileStateSnapshot, RuleAction, RuleExecutionRecord, SystemHealthEvent,
 };
-use ttl_storage::{DataPaths, SignerApiKey, TikTokCredentials};
-use ttl_tiktok::{
-    ActionDispatcher, AuthSessionCookies, CustomSignerProvider, DirectLocalProvider,
-    EulerStreamProvider, SignatureProvider,
-};
-use zeroize::Zeroizing;
+use ttl_storage::DataPaths;
+use ttl_tiktok::ActionDispatcher;
 
 use crate::bus::EventBus;
 use crate::kernel::CoreStatusSnapshot;
 use crate::profiles::{ProfileEngine, ProfileSwitchEvent};
 use crate::rules::{DispatchedRuleAction, RuleEngine, schedule_obs_source_auto_revert};
 
-/// Builds the concrete [`SignatureProvider`] for non-PythonBridge connection modes.
-pub(crate) fn build_signature_provider(
-    mode: TikTokSignerMode,
-    signer_url: &str,
-    signer_api_key: Option<&SignerApiKey>,
-    active_creds: Option<&TikTokCredentials>,
-) -> Arc<dyn SignatureProvider> {
-    let api_key = signer_api_key
-        .filter(|k| !k.is_empty())
-        .map(|k| Zeroizing::new(k.as_str().to_owned()));
-    let cookies = active_creds.map(|c| {
-        AuthSessionCookies::new(c.session_id.clone(), c.tt_target_idc.clone())
-    });
+const DEDUP_WINDOW: Duration = Duration::from_secs(3);
+const DEDUP_MAX_ENTRIES: usize = 512;
 
-    match mode {
-        TikTokSignerMode::DirectLocal => Arc::new(DirectLocalProvider::new(cookies)),
-        TikTokSignerMode::EulerStream => {
-            Arc::new(EulerStreamProvider::new(signer_url, api_key).with_session_cookies(cookies))
-        }
-        TikTokSignerMode::CustomSigner => {
-            Arc::new(CustomSignerProvider::new(signer_url, api_key))
-        }
-        TikTokSignerMode::PythonBridge => Arc::new(DirectLocalProvider::new(cookies)),
+/// Deduplicates chat events across `PythonBridge` and `DomChatEvent` failover using a
+/// `(normalized_user, normalized_text)` key within a 3-second sliding window.
+#[derive(Debug, Default)]
+pub(crate) struct ChatDeduplicator {
+    recent: HashMap<(String, String), Instant>,
+}
+
+impl ChatDeduplicator {
+    /// Creates an empty deduplicator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    /// Records a chat message seen from `PythonBridge` so failover never double-processes it.
+    pub fn record(&mut self, user: &str, text: &str, now: Instant) {
+        self.prune_if_needed(now);
+        let key = make_dedup_key(user, text);
+        self.recent.insert(key, now);
+    }
+
+    /// Returns `true` if `(user, text)` has NOT been seen within the 3-second dedup window,
+    /// and records it atomically.
+    pub fn should_accept(&mut self, user: &str, text: &str, now: Instant) -> bool {
+        self.prune_if_needed(now);
+        let key = make_dedup_key(user, text);
+        if let Some(&seen_at) = self.recent.get(&key)
+            && now.saturating_duration_since(seen_at) < DEDUP_WINDOW
+        {
+            return false;
+        }
+        self.recent.insert(key, now);
+        true
+    }
+
+    fn prune_if_needed(&mut self, now: Instant) {
+        if self.recent.len() >= DEDUP_MAX_ENTRIES {
+            self.recent
+                .retain(|_, &mut seen_at| now.saturating_duration_since(seen_at) < DEDUP_WINDOW);
+        }
+    }
+}
+
+fn make_dedup_key(user: &str, text: &str) -> (String, String) {
+    (
+        user.trim().trim_start_matches('@').to_ascii_lowercase(),
+        text.trim().to_owned(),
+    )
 }
 
 /// Resolves the path to `tiktok_bridge.py` in portable `./data/scripts/`,
@@ -228,5 +252,22 @@ pub(crate) async fn dispatch_rule_actions(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_deduplicator_suppresses_duplicates_within_3s_window() {
+        let mut dedup = ChatDeduplicator::new();
+        let t0 = Instant::now();
+
+        dedup.record("@Alice", "hola!", t0);
+        assert!(!dedup.should_accept("alice", "hola!", t0 + Duration::from_secs(1)));
+        assert!(!dedup.should_accept("ALICE", "hola!", t0 + Duration::from_millis(2900)));
+        assert!(dedup.should_accept("alice", "hola!", t0 + Duration::from_secs(3)));
+        assert!(dedup.should_accept("alice", "otro mensaje", t0 + Duration::from_secs(1)));
     }
 }

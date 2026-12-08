@@ -4697,7 +4697,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "ttl-addon-sdk"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -4720,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-addons"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4740,7 +4740,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4763,7 +4763,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-audio"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cpal",
  "regex",
@@ -4779,7 +4779,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-automod"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "regex",
@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-obs"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -4832,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-overlay-host"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -4850,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-protocol"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4861,7 +4861,7 @@ dependencies = [
 
 [[package]]
 name = "ttl-storage"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4883,14 +4883,13 @@ dependencies = [
 
 [[package]]
 name = "ttl-tiktok"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "async-trait",
  "flate2",
  "futures-util",
  "prost",
  "rand 0.9.5",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4899,7 +4898,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ttl-protocol",
- "url",
  "uuid",
  "zeroize",
 ]

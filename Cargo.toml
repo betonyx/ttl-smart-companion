@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["TTL Smart Companion Contributors"]
@@ -83,6 +83,5 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-url = "2.5"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 zeroize = { version = "1.8", features = ["derive"] }

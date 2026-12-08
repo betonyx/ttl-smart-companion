@@ -4,7 +4,7 @@ use egui::{Color32, FontId, RichText, ScrollArea, Ui};
 use ttl_core::{MAX_REPLAY_SPEED, MIN_REPLAY_SPEED, list_session_files};
 use ttl_protocol::{
     AutoModMode, CircuitBreakerState, CoreCommand, CustomCommandConfig, HealthSeverity,
-    ModerationActionKind, ModerationStatus, StorageMode, SyntheticEventKind, ViewerId,
+    ModerationActionKind, ModerationStatus, StorageMode, SyntheticEventKind, TikTokMuteDuration,
 };
 
 use crate::app::{TtlTabViewer, UiAction};
@@ -34,21 +34,53 @@ impl TtlTabViewer<'_> {
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let mut mode = self.config.automod.mode;
-                    let prev_mode = mode;
-                    ui.selectable_value(
-                        &mut mode,
-                        AutoModMode::DryRun,
-                        self.i18n.t("mod.mode.dry_run"),
-                    );
-                    ui.selectable_value(
-                        &mut mode,
-                        AutoModMode::Enforce,
-                        RichText::new(self.i18n.t("mod.mode.enforce")).color(theme::ACCENT_WARN),
-                    );
-                    if mode != prev_mode {
+                    let mut enforce_live = self.config.automod.mode == AutoModMode::Enforce;
+                    let enforce_color = if enforce_live {
+                        theme::ACCENT_WARN
+                    } else {
+                        theme::TEXT_PRIMARY
+                    };
+                    if ui
+                        .checkbox(
+                            &mut enforce_live,
+                            RichText::new(self.i18n.t("mod.enforce_live_center"))
+                                .strong()
+                                .color(enforce_color),
+                        )
+                        .changed()
+                    {
                         let mut updated = self.config.automod.clone();
-                        updated.mode = mode;
+                        updated.mode = if enforce_live {
+                            AutoModMode::Enforce
+                        } else {
+                            AutoModMode::DryRun
+                        };
+                        self.actions
+                            .push(UiAction::ApplyAutoModConfig(Box::new(updated)));
+                    }
+
+                    ui.separator();
+
+                    // Default AutoMod Mute Duration (TikTok 4 official intervals)
+                    let mut selected_dur =
+                        TikTokMuteDuration::from_seconds(self.config.automod.default_mute_duration_sec);
+                    let prev_dur = selected_dur;
+                    ui.label(
+                        RichText::new(format!("{}:", self.i18n.t("mod.default_mute_duration")))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    egui::ComboBox::from_id_salt("automod_default_mute_dur")
+                        .width(110.0)
+                        .selected_text(selected_dur.human_label())
+                        .show_ui(ui, |ui| {
+                            for dur in TikTokMuteDuration::ALL {
+                                ui.selectable_value(&mut selected_dur, dur, dur.human_label());
+                            }
+                        });
+                    if selected_dur != prev_dur {
+                        let mut updated = self.config.automod.clone();
+                        updated.default_mute_duration_sec = selected_dur.as_seconds();
                         self.actions
                             .push(UiAction::ApplyAutoModConfig(Box::new(updated)));
                     }
@@ -137,13 +169,15 @@ impl TtlTabViewer<'_> {
                             ModerationActionKind::Mute => "MUTE",
                             ModerationActionKind::Unmute => "UNMUTE",
                             ModerationActionKind::Ban => "BAN",
+                            ModerationActionKind::Unban => "UNBAN",
+                            ModerationActionKind::Pin => "PIN",
                             ModerationActionKind::Clear => "CLEAR",
                             ModerationActionKind::Flag => "FLAG",
                             ModerationActionKind::DryRun => "DRY_RUN",
                         };
                         let dur_text = entry
                             .duration_sec
-                            .map(|s| format!(" {}s", s))
+                            .map(|s| format!(" {}", TikTokMuteDuration::from_seconds(s).human_label()))
                             .unwrap_or_default();
 
                         egui::Frame::group(ui.style())
@@ -360,45 +394,107 @@ impl TtlTabViewer<'_> {
 
                 ui.add_space(6.0);
 
-                // 5. Quick Editor: Local Mod Whitelist (immutable user_id)
+                // 5. Quick Editor: Moderator Whitelist (@usuario in config.toml + SQLite IDs)
                 egui::CollapsingHeader::new(
                     RichText::new(self.i18n.t("mod.section.whitelist"))
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 )
-                .default_open(false)
+                .default_open(true)
                 .show(ui, |ui| {
+                    let mut mod_cfg = self.config.moderation.clone();
+                    let mut mod_changed = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut mod_cfg.allow_tiktok_mods,
+                                self.i18n.t("mod.whitelist.allow_tiktok_mods"),
+                            )
+                            .changed()
+                        {
+                            mod_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut mod_cfg.announce_actions_in_chat,
+                                self.i18n.t("mod.whitelist.announce_in_chat"),
+                            )
+                            .changed()
+                        {
+                            mod_changed = true;
+                        }
+                    });
+
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::TextEdit::singleline(self.mod_whitelist_id_draft)
+                            egui::TextEdit::singleline(self.mod_whitelist_handle_draft)
                                 .desired_width(160.0)
-                                .hint_text(self.i18n.t("mod.whitelist.placeholder")),
+                                .hint_text(self.i18n.t("mod.whitelist.handle_placeholder")),
                         );
                         if ui.button(self.i18n.t("mod.whitelist.add")).clicked() {
-                            let raw_id = self.mod_whitelist_id_draft.trim().to_owned();
-                            if !raw_id.is_empty() {
-                                self.actions.push(UiAction::SetLocalModWhitelist {
-                                    user_id: ViewerId::new(raw_id),
-                                    whitelisted: true,
-                                });
-                                self.mod_whitelist_id_draft.clear();
+                            let clean = self
+                                .mod_whitelist_handle_draft
+                                .trim()
+                                .trim_start_matches('@')
+                                .to_ascii_lowercase();
+                            if !clean.is_empty() {
+                                let formatted = format!("@{clean}");
+                                if !mod_cfg
+                                    .mod_whitelist
+                                    .iter()
+                                    .any(|h| h.trim_start_matches('@').eq_ignore_ascii_case(&clean))
+                                {
+                                    mod_cfg.mod_whitelist.push(formatted);
+                                    mod_changed = true;
+                                }
+                                self.mod_whitelist_handle_draft.clear();
                             }
                         }
                     });
-                    if whitelisted_mods.is_empty() {
+
+                    if mod_cfg.mod_whitelist.is_empty() {
                         ui.label(
                             RichText::new(self.i18n.t("mod.whitelist.empty"))
                                 .small()
                                 .color(theme::TEXT_MUTED),
                         );
                     } else {
+                        let mut remove_idx = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, handle) in mod_cfg.mod_whitelist.iter().enumerate() {
+                                ui.label(
+                                    RichText::new(handle)
+                                        .monospace()
+                                        .small()
+                                        .color(theme::ACCENT_SUCCESS),
+                                );
+                                if ui.small_button("x").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            }
+                        });
+                        if let Some(idx) = remove_idx {
+                            mod_cfg.mod_whitelist.remove(idx);
+                            mod_changed = true;
+                        }
+                    }
+
+                    if mod_changed {
+                        self.actions
+                            .push(UiAction::ApplyModerationConfig(mod_cfg));
+                    }
+
+                    if !whitelisted_mods.is_empty() {
+                        ui.add_space(4.0);
+                        ui.separator();
                         for m in &whitelisted_mods {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("{} (@{})", m.user_id, m.username))
                                         .monospace()
                                         .small()
-                                        .color(theme::ACCENT_SUCCESS),
+                                        .color(theme::TEXT_MUTED),
                                 );
                                 if ui.small_button("x").clicked() {
                                     self.actions.push(UiAction::SetLocalModWhitelist {

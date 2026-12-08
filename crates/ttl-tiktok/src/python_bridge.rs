@@ -30,7 +30,22 @@ use ttl_protocol::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::signer::normalize_room_handle;
+use crate::error::IngestError;
+
+/// Normalizes a user-supplied TikTok room handle (strips leading `@` and whitespace)
+/// and validates that it contains only safe handle characters.
+pub fn normalize_room_handle(raw: &str) -> Result<String, IngestError> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err(IngestError::InvalidHandle(raw.to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// Maximum permitted NDJSON line length from the Python bridge child process (64 KiB).
 pub const MAX_BRIDGE_LINE_BYTES: usize = 64 * 1024;
@@ -46,6 +61,15 @@ pub const ENV_BRIDGE_API_KEY: &str = "TTL_BRIDGE_API_KEY";
 pub const PYTHON_BRIDGE_MISSING_DEPS_CODE: &str = "PYTHON_BRIDGE_MISSING_DEPS";
 /// Diagnostic code emitted when TikTok returns `DEVICE_BLOCKED` during read ingestion.
 pub const TIKTOK_DEVICE_BLOCKED_CODE: &str = "TIKTOK_DEVICE_BLOCKED";
+/// Diagnostic code emitted when `PythonBridge` stops after exhausting consecutive reconnect attempts.
+pub const TIKTOK_MAX_RECONNECT_EXCEEDED_CODE: &str = "TIKTOK_MAX_RECONNECT_EXCEEDED";
+/// Hard cap on consecutive failed `PythonBridge` connection attempts before stopping cleanly.
+pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+/// Clear user-facing message emitted once when [`MAX_RECONNECT_ATTEMPTS`] is reached.
+pub const MAX_RECONNECT_EXHAUSTED_MESSAGE: &str =
+    "Se alcanzó el límite de 5 intentos de conexión (canal offline o inaccesible). Pulsa Conectar para reintentar.";
+
+const DEFAULT_RESPAWN_DELAY: Duration = Duration::from_secs(2);
 
 const REMOVED_SESSION_ENV: &str = "TTL_BRIDGE_SESSION_ID";
 
@@ -679,8 +703,185 @@ async fn emit_missing_deps(
         .await;
 }
 
-/// Runs the supervised read-only `PythonBridge` ingestion loop until `cancel` is triggered
-/// or a fatal dependency/script error occurs.
+fn is_connecting_progress_status(text: &str) -> bool {
+    text.trim().to_ascii_lowercase().starts_with("connecting to ")
+}
+
+async fn emit_max_reconnect_exhausted(
+    display_handle: &str,
+    state_tx: &watch::Sender<ConnectionState>,
+    event_tx: &mpsc::Sender<CoreEvent>,
+) {
+    warn!(
+        room = %display_handle,
+        max_attempts = MAX_RECONNECT_ATTEMPTS,
+        "PythonBridge stopped after reaching max consecutive reconnect attempts"
+    );
+    let _ = state_tx.send(ConnectionState::Disconnected);
+    let _ = event_tx
+        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+            subsystem: HealthSubsystem::TikTokIngest,
+            severity: HealthSeverity::Warn,
+            code: TIKTOK_MAX_RECONNECT_EXCEEDED_CODE.to_owned(),
+            message: MAX_RECONNECT_EXHAUSTED_MESSAGE.to_owned(),
+        })))
+        .await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeStreamStop {
+    Cancelled,
+    ReceiverClosed,
+    MissingDeps,
+    MaxAttemptsReached,
+    EofOrError,
+}
+
+#[derive(Debug, Default)]
+struct BridgeStreamState {
+    consecutive_failures: u32,
+    last_viewer_count: u64,
+}
+
+async fn process_bridge_stdout_stream<R: AsyncBufRead + Unpin>(
+    stdout_reader: &mut R,
+    display_handle: &str,
+    max_attempts: u32,
+    stream_state: &mut BridgeStreamState,
+    event_tx: &mpsc::Sender<CoreEvent>,
+    state_tx: &watch::Sender<ConnectionState>,
+    cancel: &CancellationToken,
+) -> BridgeStreamStop {
+    let mut device_blocked_streak: u32 = 0;
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return BridgeStreamStop::Cancelled;
+            }
+            next_line = read_bounded_line(stdout_reader, MAX_BRIDGE_LINE_BYTES) => {
+                match next_line {
+                    Ok(BoundedReadOutcome::Line(line)) => {
+                        match parse_bridge_ndjson_line(&line, &mut stream_state.last_viewer_count) {
+                            Ok(ParsedBridgeLine::Event(ev)) => {
+                                if event_tx.send(ev).await.is_err() {
+                                    return BridgeStreamStop::ReceiverClosed;
+                                }
+                            }
+                            Ok(ParsedBridgeLine::Status {
+                                connected,
+                                text,
+                                room_id,
+                                code,
+                                retry_after_secs,
+                            }) => {
+                                if code.as_deref() == Some(PYTHON_BRIDGE_MISSING_DEPS_CODE) {
+                                    emit_missing_deps(display_handle, &text, state_tx, event_tx).await;
+                                    return BridgeStreamStop::MissingDeps;
+                                }
+                                if connected {
+                                    device_blocked_streak = 0;
+                                    stream_state.consecutive_failures = 0;
+                                    let _ = state_tx.send(ConnectionState::Connected {
+                                        room_handle: display_handle.to_owned(),
+                                        room_id,
+                                    });
+                                    let _ = event_tx
+                                        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                            subsystem: HealthSubsystem::TikTokIngest,
+                                            severity: HealthSeverity::Info,
+                                            code: "TIKTOK_CONNECTED".to_owned(),
+                                            message: text,
+                                        })))
+                                        .await;
+                                } else if is_connecting_progress_status(&text) {
+                                    let _ = state_tx.send(ConnectionState::Connecting {
+                                        room_handle: display_handle.to_owned(),
+                                    });
+                                } else {
+                                    stream_state.consecutive_failures =
+                                        stream_state.consecutive_failures.saturating_add(1);
+                                    if stream_state.consecutive_failures >= max_attempts {
+                                        emit_max_reconnect_exhausted(display_handle, state_tx, event_tx).await;
+                                        return BridgeStreamStop::MaxAttemptsReached;
+                                    }
+                                    if is_device_blocked_status(code.as_deref(), &text) {
+                                        device_blocked_streak = device_blocked_streak.saturating_add(1);
+                                        let backoff = retry_after_secs
+                                            .map(Duration::from_secs)
+                                            .unwrap_or_else(|| device_blocked_backoff(device_blocked_streak));
+                                        let retry_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                                        let _ = state_tx.send(ConnectionState::Reconnecting {
+                                            room_handle: display_handle.to_owned(),
+                                            attempt: stream_state.consecutive_failures,
+                                            next_retry_ms: retry_ms,
+                                            reason: text.clone(),
+                                        });
+                                        let _ = event_tx
+                                            .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                                subsystem: HealthSubsystem::TikTokIngest,
+                                                severity: HealthSeverity::Warn,
+                                                code: TIKTOK_DEVICE_BLOCKED_CODE.to_owned(),
+                                                message: format!(
+                                                    "{text} (backing off {}s)",
+                                                    backoff.as_secs()
+                                                ),
+                                            })))
+                                            .await;
+                                    } else {
+                                        let retry_ms = retry_after_secs.unwrap_or(4).saturating_mul(1000);
+                                        let _ = state_tx.send(ConnectionState::Reconnecting {
+                                            room_handle: display_handle.to_owned(),
+                                            attempt: stream_state.consecutive_failures,
+                                            next_retry_ms: retry_ms,
+                                            reason: text.clone(),
+                                        });
+                                        let _ = event_tx
+                                            .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                                subsystem: HealthSubsystem::TikTokIngest,
+                                                severity: HealthSeverity::Warn,
+                                                code: "TIKTOK_RECONNECTING".to_owned(),
+                                                message: text,
+                                            })))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(ParsedBridgeLine::Ignored) => {}
+                            Err(err) => {
+                                warn!(error = %err, "Ignored malformed NDJSON line from PythonBridge");
+                            }
+                        }
+                    }
+                    Ok(BoundedReadOutcome::Oversized) => {
+                        warn!(
+                            max_bytes = MAX_BRIDGE_LINE_BYTES,
+                            "Rejected oversized NDJSON line from PythonBridge"
+                        );
+                        let _ = event_tx
+                            .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
+                                subsystem: HealthSubsystem::TikTokIngest,
+                                severity: HealthSeverity::Warn,
+                                code: "TIKTOK_MALFORMED_FRAME".to_owned(),
+                                message: format!(
+                                    "Dropped oversized PythonBridge line (> {MAX_BRIDGE_LINE_BYTES} bytes)."
+                                ),
+                            })))
+                            .await;
+                    }
+                    Ok(BoundedReadOutcome::Eof) => return BridgeStreamStop::EofOrError,
+                    Err(err) => {
+                        warn!(error = %err, "Error reading PythonBridge stdout");
+                        return BridgeStreamStop::EofOrError;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the supervised read-only `PythonBridge` ingestion loop until `cancel` is triggered,
+/// [`MAX_RECONNECT_ATTEMPTS`] consecutive connection failures occur, or a fatal dependency error occurs.
 pub async fn run_python_bridge_loop(
     room_handle: String,
     config: PythonBridgeConfig,
@@ -688,6 +889,29 @@ pub async fn run_python_bridge_loop(
     state_tx: watch::Sender<ConnectionState>,
     cancel: CancellationToken,
 ) {
+    run_python_bridge_loop_with_limit(
+        room_handle,
+        config,
+        MAX_RECONNECT_ATTEMPTS,
+        DEFAULT_RESPAWN_DELAY,
+        event_tx,
+        state_tx,
+        cancel,
+    )
+    .await;
+}
+
+/// Runs the supervised `PythonBridge` loop with an explicit maximum consecutive reconnect attempt cap.
+pub async fn run_python_bridge_loop_with_limit(
+    room_handle: String,
+    config: PythonBridgeConfig,
+    max_attempts: u32,
+    respawn_delay: Duration,
+    event_tx: mpsc::Sender<CoreEvent>,
+    state_tx: watch::Sender<ConnectionState>,
+    cancel: CancellationToken,
+) {
+    let max_attempts = max_attempts.clamp(1, MAX_RECONNECT_ATTEMPTS);
     let clean_handle = match normalize_room_handle(&room_handle) {
         Ok(h) => h,
         Err(err) => {
@@ -744,96 +968,111 @@ pub async fn run_python_bridge_loop(
         .await;
 
     let candidates = candidate_python_executables(config.python_executable.as_deref());
-    let mut spawned: Option<(String, tokio::process::Child)> = None;
-    let mut last_spawn_err: Option<std::io::Error> = None;
-
-    for candidate in &candidates {
-        let mut cmd = build_bridge_command(candidate, &config, &clean_handle);
-        match cmd.spawn() {
-            Ok(child) => {
-                spawned = Some((candidate.clone(), child));
-                break;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                debug!(executable = %candidate, "Python executable not found, trying next candidate");
-                last_spawn_err = Some(err);
-            }
-            Err(err) => {
-                last_spawn_err = Some(err);
-                break;
-            }
-        }
-    }
-
-    let Some((python_exe, mut child)) = spawned else {
-        let detail = match last_spawn_err {
-            Some(err) if err.kind() == ErrorKind::NotFound => {
-                "Python interpreter (python/python3) was not found on PATH.".to_owned()
-            }
-            Some(err) => format!("Failed spawning Python bridge: {err}."),
-            None => "Python interpreter was not found.".to_owned(),
-        };
-        emit_missing_deps(&display_handle, &detail, &state_tx, &event_tx).await;
-        return;
-    };
-
-    info!(
-        room = %display_handle,
-        python = %python_exe,
-        script = %config.script_path.display(),
-        "Spawned supervised read-only PythonBridge child process"
-    );
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.start_kill();
-        emit_missing_deps(
-            &display_handle,
-            "Failed capturing Python bridge stdout pipe.",
-            &state_tx,
-            &event_tx,
-        )
-        .await;
-        return;
-    };
-
-    let missing_deps_flag = Arc::new(AtomicBool::new(false));
-    let stderr_task = child.stderr.take().map(|stderr| {
-        let flag = Arc::clone(&missing_deps_flag);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            loop {
-                match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES).await {
-                    Ok(BoundedReadOutcome::Line(line)) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            if trimmed.contains(PYTHON_BRIDGE_MISSING_DEPS_CODE)
-                                || trimmed.contains("No module named 'TikTokLive'")
-                                || trimmed.contains("ModuleNotFoundError")
-                            {
-                                flag.store(true, Ordering::Relaxed);
-                            }
-                            warn!(target: "ttl_tiktok::python_bridge", stderr = %trimmed, "PythonBridge stderr");
-                        }
-                    }
-                    Ok(BoundedReadOutcome::Oversized) => {
-                        warn!(
-                            max_bytes = MAX_STDERR_LINE_BYTES,
-                            "PythonBridge stderr line exceeded bound and was dropped"
-                        );
-                    }
-                    Ok(BoundedReadOutcome::Eof) | Err(_) => break,
-                }
-            }
-        })
-    });
-
-    let mut stdout_reader = BufReader::new(stdout);
-    let mut last_viewer_count: u64 = 0;
-    let mut device_blocked_streak: u32 = 0;
+    let mut stream_state = BridgeStreamState::default();
 
     loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
+        if cancel.is_cancelled() {
+            let _ = state_tx.send(ConnectionState::Disconnected);
+            return;
+        }
+
+        let mut spawned: Option<(String, tokio::process::Child)> = None;
+        let mut last_spawn_err: Option<std::io::Error> = None;
+
+        for candidate in &candidates {
+            let mut cmd = build_bridge_command(candidate, &config, &clean_handle);
+            match cmd.spawn() {
+                Ok(child) => {
+                    spawned = Some((candidate.clone(), child));
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    debug!(executable = %candidate, "Python executable not found, trying next candidate");
+                    last_spawn_err = Some(err);
+                }
+                Err(err) => {
+                    last_spawn_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        let Some((python_exe, mut child)) = spawned else {
+            let detail = match last_spawn_err {
+                Some(err) if err.kind() == ErrorKind::NotFound => {
+                    "Python interpreter (python/python3) was not found on PATH.".to_owned()
+                }
+                Some(err) => format!("Failed spawning Python bridge: {err}."),
+                None => "Python interpreter was not found.".to_owned(),
+            };
+            emit_missing_deps(&display_handle, &detail, &state_tx, &event_tx).await;
+            return;
+        };
+
+        info!(
+            room = %display_handle,
+            python = %python_exe,
+            script = %config.script_path.display(),
+            "Spawned supervised read-only PythonBridge child process"
+        );
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.start_kill();
+            emit_missing_deps(
+                &display_handle,
+                "Failed capturing Python bridge stdout pipe.",
+                &state_tx,
+                &event_tx,
+            )
+            .await;
+            return;
+        };
+
+        let missing_deps_flag = Arc::new(AtomicBool::new(false));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let flag = Arc::clone(&missing_deps_flag);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES).await {
+                        Ok(BoundedReadOutcome::Line(line)) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                if trimmed.contains(PYTHON_BRIDGE_MISSING_DEPS_CODE)
+                                    || trimmed.contains("No module named 'TikTokLive'")
+                                    || trimmed.contains("ModuleNotFoundError")
+                                {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                                warn!(target: "ttl_tiktok::python_bridge", stderr = %trimmed, "PythonBridge stderr");
+                            }
+                        }
+                        Ok(BoundedReadOutcome::Oversized) => {
+                            warn!(
+                                max_bytes = MAX_STDERR_LINE_BYTES,
+                                "PythonBridge stderr line exceeded bound and was dropped"
+                            );
+                        }
+                        Ok(BoundedReadOutcome::Eof) | Err(_) => break,
+                    }
+                }
+            })
+        });
+
+        let mut stdout_reader = BufReader::new(stdout);
+        let stop_reason = process_bridge_stdout_stream(
+            &mut stdout_reader,
+            &display_handle,
+            max_attempts,
+            &mut stream_state,
+            &event_tx,
+            &state_tx,
+            &cancel,
+        )
+        .await;
+
+        match stop_reason {
+            BridgeStreamStop::Cancelled => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 if let Some(t) = stderr_task {
@@ -850,158 +1089,91 @@ pub async fn run_python_bridge_loop(
                     .await;
                 return;
             }
-            next_line = read_bounded_line(&mut stdout_reader, MAX_BRIDGE_LINE_BYTES) => {
-                match next_line {
-                    Ok(BoundedReadOutcome::Line(line)) => {
-                        match parse_bridge_ndjson_line(&line, &mut last_viewer_count) {
-                            Ok(ParsedBridgeLine::Event(ev)) => {
-                                if event_tx.send(ev).await.is_err() {
-                                    let _ = child.start_kill();
-                                    let _ = child.wait().await;
-                                    if let Some(t) = stderr_task {
-                                        t.abort();
-                                    }
-                                    let _ = state_tx.send(ConnectionState::Disconnected);
-                                    return;
-                                }
-                            }
-                            Ok(ParsedBridgeLine::Status {
-                                connected,
-                                text,
-                                room_id,
-                                code,
-                                retry_after_secs,
-                            }) => {
-                                if code.as_deref() == Some(PYTHON_BRIDGE_MISSING_DEPS_CODE) {
-                                    missing_deps_flag.store(true, Ordering::Relaxed);
-                                    emit_missing_deps(&display_handle, &text, &state_tx, &event_tx).await;
-                                    let _ = child.start_kill();
-                                    let _ = child.wait().await;
-                                    if let Some(t) = stderr_task {
-                                        t.abort();
-                                    }
-                                    return;
-                                }
-                                if connected {
-                                    device_blocked_streak = 0;
-                                    let _ = state_tx.send(ConnectionState::Connected {
-                                        room_handle: display_handle.clone(),
-                                        room_id,
-                                    });
-                                    let _ = event_tx
-                                        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::TikTokIngest,
-                                            severity: HealthSeverity::Info,
-                                            code: "TIKTOK_CONNECTED".to_owned(),
-                                            message: text,
-                                        })))
-                                        .await;
-                                } else if is_device_blocked_status(code.as_deref(), &text) {
-                                    device_blocked_streak = device_blocked_streak.saturating_add(1);
-                                    let backoff = retry_after_secs
-                                        .map(Duration::from_secs)
-                                        .unwrap_or_else(|| device_blocked_backoff(device_blocked_streak));
-                                    let retry_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
-                                    let _ = state_tx.send(ConnectionState::Reconnecting {
-                                        room_handle: display_handle.clone(),
-                                        attempt: device_blocked_streak,
-                                        next_retry_ms: retry_ms,
-                                        reason: text.clone(),
-                                    });
-                                    let _ = event_tx
-                                        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::TikTokIngest,
-                                            severity: HealthSeverity::Warn,
-                                            code: TIKTOK_DEVICE_BLOCKED_CODE.to_owned(),
-                                            message: format!(
-                                                "{text} (backing off {}s)",
-                                                backoff.as_secs()
-                                            ),
-                                        })))
-                                        .await;
-                                } else {
-                                    let _ = state_tx.send(ConnectionState::Connecting {
-                                        room_handle: display_handle.clone(),
-                                    });
-                                    let _ = event_tx
-                                        .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                            subsystem: HealthSubsystem::TikTokIngest,
-                                            severity: HealthSeverity::Warn,
-                                            code: "TIKTOK_RECONNECTING".to_owned(),
-                                            message: text,
-                                        })))
-                                        .await;
-                                }
-                            }
-                            Ok(ParsedBridgeLine::Ignored) => {}
-                            Err(err) => {
-                                warn!(error = %err, "Ignored malformed NDJSON line from PythonBridge");
-                            }
-                        }
-                    }
-                    Ok(BoundedReadOutcome::Oversized) => {
-                        warn!(
-                            max_bytes = MAX_BRIDGE_LINE_BYTES,
-                            "Rejected oversized NDJSON line from PythonBridge"
-                        );
-                        let _ = event_tx
-                            .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                                subsystem: HealthSubsystem::TikTokIngest,
-                                severity: HealthSeverity::Warn,
-                                code: "TIKTOK_MALFORMED_FRAME".to_owned(),
-                                message: format!(
-                                    "Dropped oversized PythonBridge line (> {MAX_BRIDGE_LINE_BYTES} bytes)."
-                                ),
-                            })))
-                            .await;
-                    }
-                    Ok(BoundedReadOutcome::Eof) => break,
-                    Err(err) => {
-                        warn!(error = %err, "Error reading PythonBridge stdout");
-                        break;
-                    }
+            BridgeStreamStop::ReceiverClosed => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if let Some(t) = stderr_task {
+                    t.abort();
                 }
+                let _ = state_tx.send(ConnectionState::Disconnected);
+                return;
             }
+            BridgeStreamStop::MissingDeps => {
+                missing_deps_flag.store(true, Ordering::Relaxed);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                return;
+            }
+            BridgeStreamStop::MaxAttemptsReached => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                return;
+            }
+            BridgeStreamStop::EofOrError => {}
         }
-    }
 
-    let exit_status = child.wait().await.ok();
-    if let Some(t) = stderr_task {
-        let _ = t.await;
-    }
+        let exit_status = child.wait().await.ok();
+        if let Some(t) = stderr_task {
+            let _ = t.await;
+        }
 
-    if cancel.is_cancelled() {
-        let _ = state_tx.send(ConnectionState::Disconnected);
-        return;
-    }
+        if cancel.is_cancelled() {
+            let _ = state_tx.send(ConnectionState::Disconnected);
+            return;
+        }
 
-    let exit_code = exit_status.and_then(|s| s.code());
-    if missing_deps_flag.load(Ordering::Relaxed) || exit_code == Some(2) {
-        emit_missing_deps(
-            &display_handle,
-            "TikTokLive>=7.0.0 is not installed in the active Python environment.",
-            &state_tx,
-            &event_tx,
-        )
-        .await;
-    } else {
+        let exit_code = exit_status.and_then(|s| s.code());
+        if missing_deps_flag.load(Ordering::Relaxed) || exit_code == Some(2) {
+            emit_missing_deps(
+                &display_handle,
+                "TikTokLive>=7.0.0 is not installed in the active Python environment.",
+                &state_tx,
+                &event_tx,
+            )
+            .await;
+            return;
+        }
+
+        stream_state.consecutive_failures = stream_state.consecutive_failures.saturating_add(1);
+        if stream_state.consecutive_failures >= max_attempts {
+            emit_max_reconnect_exhausted(&display_handle, &state_tx, &event_tx).await;
+            return;
+        }
+
+        let attempt = stream_state.consecutive_failures;
+        let retry_ms = u64::try_from(respawn_delay.as_millis()).unwrap_or(2000);
         let msg = format!(
-            "PythonBridge exited unexpectedly (exit_code={exit_code:?})."
+            "PythonBridge exited unexpectedly (exit_code={exit_code:?}); attempt {attempt}/{max_attempts}."
         );
-        warn!(room = %display_handle, ?exit_code, "PythonBridge process exited");
-        let _ = state_tx.send(ConnectionState::FatalError {
-            room_handle: display_handle,
-            code: "PYTHON_BRIDGE_EXITED".to_owned(),
-            message: msg.clone(),
+        warn!(room = %display_handle, ?exit_code, attempt, "PythonBridge process exited");
+        let _ = state_tx.send(ConnectionState::Reconnecting {
+            room_handle: display_handle.clone(),
+            attempt,
+            next_retry_ms: retry_ms,
+            reason: msg.clone(),
         });
         let _ = event_tx
             .send(CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
                 subsystem: HealthSubsystem::TikTokIngest,
-                severity: HealthSeverity::Critical,
+                severity: HealthSeverity::Warn,
                 code: "PYTHON_BRIDGE_EXITED".to_owned(),
                 message: msg,
             })))
             .await;
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = state_tx.send(ConnectionState::Disconnected);
+                return;
+            }
+            () = tokio::time::sleep(respawn_delay) => {}
+        }
     }
 }
 
@@ -1181,5 +1353,56 @@ mod tests {
                 .any(|(k, v)| k == REMOVED_SESSION_ENV && v.is_none()),
             "TTL_BRIDGE_SESSION_ID must be explicitly removed from child env"
         );
+    }
+
+    #[tokio::test]
+    async fn python_bridge_stops_after_max_reconnect_attempts_and_resets_on_connect() {
+        let mut ndjson = String::new();
+        // 3 offline failures, then a clean connect (resets counter to 0), then 5 offline failures + 1 extra
+        for _ in 0..3 {
+            ndjson.push_str(r#"{"type":"status","connected":false,"text":"Connecting to @offline_user..."}"#);
+            ndjson.push('\n');
+            ndjson.push_str(r#"{"type":"status","connected":false,"text":"UserOfflineError: channel is offline"}"#);
+            ndjson.push('\n');
+        }
+        ndjson.push_str(r#"{"type":"status","connected":true,"room_id":"999","text":"Connected to @offline_user"}"#);
+        ndjson.push('\n');
+        for _ in 0..6 {
+            ndjson.push_str(r#"{"type":"status","connected":false,"text":"Connecting to @offline_user..."}"#);
+            ndjson.push('\n');
+            ndjson.push_str(r#"{"type":"status","connected":false,"text":"UserOfflineError: channel is offline"}"#);
+            ndjson.push('\n');
+        }
+
+        let mut reader = BufReader::new(Cursor::new(ndjson.into_bytes()));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Disconnected);
+        let cancel = CancellationToken::new();
+        let mut stream_state = BridgeStreamState::default();
+
+        let stop = process_bridge_stdout_stream(
+            &mut reader,
+            "@offline_user",
+            MAX_RECONNECT_ATTEMPTS,
+            &mut stream_state,
+            &event_tx,
+            &state_tx,
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(stop, BridgeStreamStop::MaxAttemptsReached);
+        assert_eq!(stream_state.consecutive_failures, MAX_RECONNECT_ATTEMPTS);
+        assert_eq!(*state_rx.borrow(), ConnectionState::Disconnected);
+
+        let mut exhausted_msgs = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let CoreEvent::SystemHealth(h) = ev
+                && h.code == TIKTOK_MAX_RECONNECT_EXCEEDED_CODE
+            {
+                exhausted_msgs.push(h.message);
+            }
+        }
+        assert_eq!(exhausted_msgs, vec![MAX_RECONNECT_EXHAUSTED_MESSAGE.to_owned()]);
     }
 }

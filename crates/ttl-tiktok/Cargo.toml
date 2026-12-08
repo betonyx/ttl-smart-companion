@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Pure Rust read-only TikTok Live WebSocket + Protobuf ingestion, pluggable SignatureProvider, and connection lifecycle state machine."
+description = "TikTok Live PythonBridge ingest, loopback Live Center Browser Bridge, and outbound action rate limiter."
 
 [lints]
 workspace = true
@@ -15,7 +15,6 @@ flate2.workspace = true
 futures-util.workspace = true
 prost.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -24,6 +23,5 @@ tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 ttl-protocol.workspace = true
-url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

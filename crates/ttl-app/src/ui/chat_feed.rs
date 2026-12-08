@@ -2,7 +2,7 @@
 
 use egui::{FontId, RichText, ScrollArea, Ui};
 use ttl_protocol::{
-    BattleStatus, ConnectionState, CoreEvent, EventEnvelope, EventSource, GoalType, HealthSeverity,
+    BattleStatus, CoreEvent, EventEnvelope, EventSource, GoalType, HealthSeverity,
     PollStatus, TagSource, ViewerId,
 };
 
@@ -75,16 +75,12 @@ impl TtlTabViewer<'_> {
 
         ui.separator();
 
-        // Outbound Chat Reply Box (enabled when connected + authenticated + breaker closed)
+        // Outbound Chat Reply Box (enabled whenever Live Center Browser Bridge is ready & breaker closed)
         let status = self.core.status_snapshot();
-        let is_connected = matches!(status.connection_state, ConnectionState::Connected { .. });
-        let can_send_chat = is_connected
-            && status.auth_mode.is_authenticated()
-            && !status.circuit_breaker_state.is_open();
-        let disabled_tooltip = if !status.auth_mode.is_authenticated() {
+        let bridge_ready = status.browser_bridge.is_ready() || status.auth_mode.is_authenticated();
+        let can_send_chat = bridge_ready && !status.circuit_breaker_state.is_open();
+        let disabled_tooltip = if !bridge_ready {
             Some(self.i18n.t("chat.send_disabled_readonly").to_owned())
-        } else if !is_connected {
-            Some(self.i18n.t("chat.send_disabled_disconnected").to_owned())
         } else if status.circuit_breaker_state.is_open() {
             Some(self.i18n.t("chat.send_disabled_breaker").to_owned())
         } else {

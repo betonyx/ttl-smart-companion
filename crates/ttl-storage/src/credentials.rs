@@ -6,8 +6,8 @@
 //!    `./data/vault/credentials.enc` using **Argon2id** key derivation +
 //!    **XChaCha20-Poly1305** authenticated encryption, with `zeroize` on lock/drop.
 //!
-//! Session credentials (`sessionid`, `tt-target-idc`) are NEVER written to
-//! `config.toml` or `.jsonl` session recordings.
+//! Stores OBS WebSocket passwords, addon secrets, and local-only Browser Bridge tokens.
+//! Secrets are NEVER written to `config.toml` or `.jsonl` session recordings.
 
 use std::fmt;
 use std::fs;
@@ -24,10 +24,7 @@ use crate::config::write_bytes_atomic;
 use crate::error::{StorageError, StorageResult};
 
 const KEYRING_SERVICE: &str = "ttl-smart-companion";
-const KEYRING_ACCOUNT_SESSION_ID: &str = "tiktok_sessionid";
-const KEYRING_ACCOUNT_TARGET_IDC: &str = "tiktok_tt_target_idc";
 const KEYRING_ACCOUNT_OBS_PASSWORD: &str = "obs_websocket_password";
-const KEYRING_ACCOUNT_SIGNER_API_KEY: &str = "tiktok_signer_api_key";
 
 const VAULT_MAGIC: &[u8; 4] = b"TTLV";
 const VAULT_VERSION: u8 = 1;
@@ -39,96 +36,6 @@ const HEADER_LEN: usize = 4 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN; // 57 bytes
 const DEFAULT_ARGON2_M_COST_KIB: u32 = 19_456;
 const DEFAULT_ARGON2_T_COST: u32 = 2;
 const DEFAULT_ARGON2_P_COST: u32 = 1;
-
-/// Sensitive TikTok authenticated session cookies.
-///
-/// Automatically zeroized from memory on drop and always redacted in `Debug` output.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct TikTokCredentials {
-    /// TikTok `sessionid` cookie value.
-    pub session_id: String,
-    /// TikTok `tt-target-idc` routing cookie value.
-    pub tt_target_idc: String,
-}
-
-impl TikTokCredentials {
-    /// Constructs a new credential pair after trimming surrounding whitespace.
-    ///
-    /// Supports both plain `sessionid` + separate `tt_target_idc` and the combined
-    /// `sessionid|tt-target-idc` format (matching `TikTokLive` v7 `set_session(sid, idc)`).
-    /// When `session_id` contains `|`, it is split on the first `|`; an explicitly provided
-    /// non-empty `tt_target_idc` takes precedence over the embedded suffix.
-    #[must_use]
-    pub fn new(session_id: impl Into<String>, tt_target_idc: impl Into<String>) -> Self {
-        let raw_sid = session_id.into();
-        let raw_idc = tt_target_idc.into();
-        let explicit_idc = raw_idc.trim();
-
-        let (parsed_sid, parsed_idc) = if let Some((sid_part, idc_part)) = raw_sid.split_once('|') {
-            let sid = sid_part.trim().to_owned();
-            let idc = if !explicit_idc.is_empty() {
-                explicit_idc.to_owned()
-            } else {
-                idc_part.trim().to_owned()
-            };
-            (sid, idc)
-        } else {
-            (raw_sid.trim().to_owned(), explicit_idc.to_owned())
-        };
-
-        Self {
-            session_id: parsed_sid,
-            tt_target_idc: parsed_idc,
-        }
-    }
-
-    /// Parses a single input string that may be either plain `sessionid` or
-    /// combined `sessionid|tt-target-idc`.
-    #[must_use]
-    pub fn parse_combined(raw: &str) -> Self {
-        Self::new(raw, "")
-    }
-
-    /// Formats credentials as `sessionid|tt-target-idc` when `tt_target_idc` is non-empty,
-    /// or plain `sessionid` otherwise, wrapped in [`Zeroizing`] for automatic memory scrubbing.
-    #[must_use]
-    pub fn to_combined_zeroizing(&self) -> Zeroizing<String> {
-        if self.tt_target_idc.is_empty() {
-            Zeroizing::new(self.session_id.clone())
-        } else {
-            Zeroizing::new(format!("{}|{}", self.session_id, self.tt_target_idc))
-        }
-    }
-
-    /// Returns `true` if `session_id` is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.session_id.is_empty()
-    }
-}
-
-impl fmt::Debug for TikTokCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TikTokCredentials")
-            .field(
-                "session_id",
-                if self.session_id.is_empty() {
-                    &"<empty>"
-                } else {
-                    &"[REDACTED]"
-                },
-            )
-            .field(
-                "tt_target_idc",
-                if self.tt_target_idc.is_empty() {
-                    &"<empty>"
-                } else {
-                    &"[REDACTED]"
-                },
-            )
-            .finish()
-    }
-}
 
 /// Sensitive OBS Studio WebSocket v5 password.
 ///
@@ -168,44 +75,6 @@ impl fmt::Debug for ObsPassword {
     }
 }
 
-/// Sensitive external TikTok signer API key (e.g. EulerStream `x-api-key`).
-///
-/// Automatically zeroized from memory on drop and always redacted in `Debug` output.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct SignerApiKey(pub String);
-
-impl SignerApiKey {
-    /// Constructs a new signer API key wrapper after trimming surrounding whitespace.
-    #[must_use]
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self(api_key.into().trim().to_owned())
-    }
-
-    /// Returns the underlying API key string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns `true` if the API key is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl fmt::Debug for SignerApiKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SignerApiKey")
-            .field(if self.0.is_empty() {
-                &"<empty>"
-            } else {
-                &"[REDACTED]"
-            })
-            .finish()
-    }
-}
-
 /// Primary credential backend backed by the OS native credential store (`keyring`).
 #[derive(Debug, Clone)]
 pub struct OsKeyringStore {
@@ -227,68 +96,6 @@ impl OsKeyringStore {
         Self {
             service: service.into(),
         }
-    }
-
-    /// Saves `sessionid` and `tt-target-idc` to the OS native credential store.
-    pub fn save(&self, creds: &TikTokCredentials) -> StorageResult<()> {
-        if creds.session_id.is_empty() {
-            return Err(StorageError::Keyring(
-                "sessionid cannot be empty".to_owned(),
-            ));
-        }
-
-        let session_entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SESSION_ID)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        session_entry
-            .set_password(&creds.session_id)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-
-        let idc_entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_TARGET_IDC)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        if creds.tt_target_idc.is_empty() {
-            let _ = idc_entry.delete_credential();
-        } else {
-            idc_entry
-                .set_password(&creds.tt_target_idc)
-                .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        }
-
-        Ok(())
-    }
-
-    /// Loads `sessionid` and `tt-target-idc` from the OS native credential store.
-    /// Returns `Ok(None)` if no credentials are stored.
-    pub fn load(&self) -> StorageResult<Option<TikTokCredentials>> {
-        let session_entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SESSION_ID)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        let session_id = match session_entry.get_password() {
-            Ok(val) => val,
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(err) => return Err(StorageError::Keyring(err.to_string())),
-        };
-
-        let idc_entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_TARGET_IDC)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        let tt_target_idc = match idc_entry.get_password() {
-            Ok(val) => val,
-            Err(keyring::Error::NoEntry) => String::new(),
-            Err(err) => return Err(StorageError::Keyring(err.to_string())),
-        };
-
-        Ok(Some(TikTokCredentials::new(session_id, tt_target_idc)))
-    }
-
-    /// Deletes stored credentials from the OS native credential store.
-    pub fn clear(&self) -> StorageResult<()> {
-        for account in [KEYRING_ACCOUNT_SESSION_ID, KEYRING_ACCOUNT_TARGET_IDC] {
-            let entry = keyring::Entry::new(&self.service, account)
-                .map_err(|err| StorageError::Keyring(err.to_string()))?;
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(err) => return Err(StorageError::Keyring(err.to_string())),
-            }
-        }
-        Ok(())
     }
 
     /// Saves the OBS WebSocket v5 password to the OS native credential store (`R.02`, SRS 5.3).
@@ -322,51 +129,6 @@ impl OsKeyringStore {
     /// Deletes the stored OBS WebSocket v5 password from the OS native credential store.
     pub fn clear_obs_password(&self) -> StorageResult<()> {
         let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_OBS_PASSWORD)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(StorageError::Keyring(err.to_string())),
-        }
-    }
-
-    /// Saves the external TikTok signer API key to the OS native credential store (`R.02`).
-    pub fn save_signer_api_key(&self, api_key: &SignerApiKey) -> StorageResult<()> {
-        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        if api_key.is_empty() {
-            match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(err) => Err(StorageError::Keyring(err.to_string())),
-            }
-        } else {
-            entry
-                .set_password(api_key.as_str())
-                .map_err(|err| StorageError::Keyring(err.to_string()))
-        }
-    }
-
-    /// Loads the external TikTok signer API key from the OS native credential store.
-    /// Returns `Ok(None)` if no API key is stored.
-    pub fn load_signer_api_key(&self) -> StorageResult<Option<SignerApiKey>> {
-        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
-            .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        match entry.get_password() {
-            Ok(val) => {
-                let key = SignerApiKey::new(val);
-                if key.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(key))
-                }
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(StorageError::Keyring(err.to_string())),
-        }
-    }
-
-    /// Deletes the stored external TikTok signer API key from the OS native credential store.
-    pub fn clear_signer_api_key(&self) -> StorageResult<()> {
-        let entry = keyring::Entry::new(&self.service, KEYRING_ACCOUNT_SIGNER_API_KEY)
             .map_err(|err| StorageError::Keyring(err.to_string()))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -418,13 +180,7 @@ impl OsKeyringStore {
 #[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct VaultPayload {
     #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    tt_target_idc: String,
-    #[serde(default)]
     obs_password: String,
-    #[serde(default)]
-    signer_api_key: String,
     #[serde(default)]
     addon_secrets: Vec<(String, String)>,
 }
@@ -463,26 +219,8 @@ impl EncryptedVault {
         self.path.exists()
     }
 
-    /// Encrypts `creds` under `passphrase` using Argon2id + XChaCha20-Poly1305 and
-    /// writes the vault atomically to disk, preserving any stored OBS password and signer API key.
-    pub fn save(&self, creds: &TikTokCredentials, passphrase: &str) -> StorageResult<()> {
-        if creds.session_id.is_empty() {
-            return Err(StorageError::Vault(
-                "sessionid cannot be empty".to_owned(),
-            ));
-        }
-        let mut payload = if self.exists() {
-            self.load_payload(passphrase).unwrap_or_default()
-        } else {
-            VaultPayload::default()
-        };
-        payload.session_id = creds.session_id.clone();
-        payload.tt_target_idc = creds.tt_target_idc.clone();
-        self.save_payload(&payload, passphrase)
-    }
-
     /// Saves the OBS WebSocket v5 password inside the encrypted dual-boot vault,
-    /// preserving any stored TikTok credentials and signer API key.
+    /// preserving any stored addon secrets.
     pub fn save_obs_password(&self, password: &ObsPassword, passphrase: &str) -> StorageResult<()> {
         let mut payload = if self.exists() {
             self.load_payload(passphrase).unwrap_or_default()
@@ -493,43 +231,6 @@ impl EncryptedVault {
         self.save_payload(&payload, passphrase)
     }
 
-    /// Saves the external TikTok signer API key inside the encrypted dual-boot vault,
-    /// preserving any stored TikTok credentials and OBS password.
-    pub fn save_signer_api_key(
-        &self,
-        api_key: &SignerApiKey,
-        passphrase: &str,
-    ) -> StorageResult<()> {
-        let mut payload = if self.exists() {
-            self.load_payload(passphrase).unwrap_or_default()
-        } else {
-            VaultPayload::default()
-        };
-        payload.signer_api_key = api_key.as_str().to_owned();
-        self.save_payload(&payload, passphrase)
-    }
-
-    /// Clears the stored external TikTok signer API key inside the encrypted dual-boot vault,
-    /// preserving any stored TikTok credentials and OBS password.
-    pub fn clear_signer_api_key(&self, passphrase: &str) -> StorageResult<()> {
-        if !self.exists() {
-            return Ok(());
-        }
-        let mut payload = self.load_payload(passphrase)?;
-        payload.signer_api_key.zeroize();
-        self.save_payload(&payload, passphrase)
-    }
-
-    /// Decrypts and loads `TikTokCredentials` from disk using `passphrase`.
-    /// Returns `StorageError::Vault` if the passphrase is incorrect or the file is tampered.
-    pub fn load(&self, passphrase: &str) -> StorageResult<TikTokCredentials> {
-        let payload = self.load_payload(passphrase)?;
-        Ok(TikTokCredentials::new(
-            payload.session_id.clone(),
-            payload.tt_target_idc.clone(),
-        ))
-    }
-
     /// Decrypts and loads the OBS WebSocket v5 password from disk using `passphrase`.
     pub fn load_obs_password(&self, passphrase: &str) -> StorageResult<Option<ObsPassword>> {
         let payload = self.load_payload(passphrase)?;
@@ -537,16 +238,6 @@ impl EncryptedVault {
             Ok(None)
         } else {
             Ok(Some(ObsPassword::new(payload.obs_password.clone())))
-        }
-    }
-
-    /// Decrypts and loads the external TikTok signer API key from disk using `passphrase`.
-    pub fn load_signer_api_key(&self, passphrase: &str) -> StorageResult<Option<SignerApiKey>> {
-        let payload = self.load_payload(passphrase)?;
-        if payload.signer_api_key.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(SignerApiKey::new(payload.signer_api_key.clone())))
         }
     }
 
@@ -795,138 +486,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encrypted_vault_roundtrips_and_rejects_wrong_passphrase() {
-        let dir = TempDir::new().unwrap();
+    fn encrypted_vault_roundtrips_obs_password_and_rejects_wrong_passphrase() {
+        let dir = TempDir::new().ok();
+        let Some(dir) = dir else {
+            panic!("failed to create tempdir");
+        };
         let vault_path = dir.path().join("vault").join("credentials.enc");
         let vault = EncryptedVault::new(&vault_path);
 
-        let creds = TikTokCredentials::new("sess_secret_98765", "useast2a");
-        vault.save(&creds, "correct-horse-battery-staple").unwrap();
+        let pwd = ObsPassword::new("obs_secret_98765");
+        assert!(vault.save_obs_password(&pwd, "correct-horse-battery-staple").is_ok());
         assert!(vault.exists());
 
         // Raw file on disk must not contain plaintext secrets.
-        let raw_bytes = fs::read(&vault_path).unwrap();
+        let raw_bytes = fs::read(&vault_path).unwrap_or_default();
         let raw_str = String::from_utf8_lossy(&raw_bytes);
-        assert!(!raw_str.contains("sess_secret_98765"));
-        assert!(!raw_str.contains("useast2a"));
+        assert!(!raw_str.contains("obs_secret_98765"));
 
         // Round-trip with correct passphrase succeeds.
-        let loaded = vault.load("correct-horse-battery-staple").unwrap();
-        assert_eq!(loaded, creds);
+        let loaded = vault.load_obs_password("correct-horse-battery-staple").ok().flatten();
+        assert_eq!(loaded, Some(pwd));
 
         // Wrong passphrase must fail AEAD authentication.
-        let err = vault.load("wrong-passphrase").unwrap_err();
-        assert!(matches!(err, StorageError::Vault(_)));
+        let err = vault.load_obs_password("wrong-passphrase");
+        assert!(matches!(err, Err(StorageError::Vault(_))));
     }
 
     #[test]
     fn encrypted_vault_detects_header_tampering() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().ok();
+        let Some(dir) = dir else {
+            panic!("failed to create tempdir");
+        };
         let vault_path = dir.path().join("vault").join("credentials.enc");
         let vault = EncryptedVault::new(&vault_path);
 
-        let creds = TikTokCredentials::new("sess_tamper_test", "eu_west");
-        vault.save(&creds, "strong-pass").unwrap();
+        let pwd = ObsPassword::new("obs_tamper_test");
+        assert!(vault.save_obs_password(&pwd, "strong-pass").is_ok());
 
-        let mut bytes = fs::read(&vault_path).unwrap();
-        // Flip a bit in the nonce/header area (bound via AAD).
+        let mut bytes = fs::read(&vault_path).unwrap_or_default();
         bytes[HEADER_LEN - 1] ^= 0x01;
-        fs::write(&vault_path, &bytes).unwrap();
+        assert!(fs::write(&vault_path, &bytes).is_ok());
 
-        assert!(vault.load("strong-pass").is_err());
+        assert!(vault.load_obs_password("strong-pass").is_err());
     }
 
     #[test]
-    fn credentials_debug_redacts_secrets_and_zeroizes_on_call() {
-        let mut creds = TikTokCredentials::new("super_secret_cookie", "us_east");
-        let dbg = format!("{creds:?}");
-        assert!(!dbg.contains("super_secret_cookie"));
-        assert!(!dbg.contains("us_east"));
+    fn obs_password_debug_redacts_secret_and_zeroizes() {
+        let mut pwd = ObsPassword::new("super_secret_obs_pwd");
+        let dbg = format!("{pwd:?}");
+        assert!(!dbg.contains("super_secret_obs_pwd"));
         assert!(dbg.contains("[REDACTED]"));
 
-        creds.zeroize();
-        assert!(creds.session_id.is_empty());
-        assert!(creds.tt_target_idc.is_empty());
-    }
-
-    #[test]
-    fn signer_api_key_roundtrips_in_encrypted_vault_redacts_debug_and_zeroizes() {
-        let dir = TempDir::new().unwrap();
-        let vault_path = dir.path().join("vault").join("credentials.enc");
-        let vault = EncryptedVault::new(&vault_path);
-
-        let mut api_key = SignerApiKey::new("  euler_live_secret_key_999  ");
-        assert_eq!(api_key.as_str(), "euler_live_secret_key_999");
-
-        // Debug must redact the raw secret.
-        let dbg = format!("{api_key:?}");
-        assert!(!dbg.contains("euler_live_secret_key_999"));
-        assert!(dbg.contains("[REDACTED]"));
-
-        // Save alongside TikTokCredentials and verify both survive round-trip.
-        let creds = TikTokCredentials::new("sess_abc", "us_east");
-        vault.save(&creds, "vault-pass-123").unwrap();
-        vault.save_signer_api_key(&api_key, "vault-pass-123").unwrap();
-
-        // Raw encrypted file must not contain plaintext API key.
-        let raw_bytes = fs::read(&vault_path).unwrap();
-        let raw_str = String::from_utf8_lossy(&raw_bytes);
-        assert!(!raw_str.contains("euler_live_secret_key_999"));
-
-        let loaded_key = vault.load_signer_api_key("vault-pass-123").unwrap();
-        assert_eq!(loaded_key, Some(api_key.clone()));
-        assert_eq!(vault.load("vault-pass-123").unwrap(), creds);
-
-        // Clearing API key removes it while preserving TikTokCredentials.
-        vault.clear_signer_api_key("vault-pass-123").unwrap();
-        assert_eq!(vault.load_signer_api_key("vault-pass-123").unwrap(), None);
-        assert_eq!(vault.load("vault-pass-123").unwrap(), creds);
-
-        // Zeroization wipes in-memory secret.
-        api_key.zeroize();
-        assert!(api_key.is_empty());
-        assert_eq!(format!("{api_key:?}"), "SignerApiKey(\"<empty>\")");
-    }
-
-    #[test]
-    fn parses_combined_session_id_and_tt_target_idc_format() {
-        let combined = TikTokCredentials::new("  sess_v7_token | useast2a  ", "");
-        assert_eq!(combined.session_id, "sess_v7_token");
-        assert_eq!(combined.tt_target_idc, "useast2a");
-        assert_eq!(
-            combined.to_combined_zeroizing().as_str(),
-            "sess_v7_token|useast2a"
-        );
-
-        let via_helper = TikTokCredentials::parse_combined("sess_helper|eu_west");
-        assert_eq!(via_helper.session_id, "sess_helper");
-        assert_eq!(via_helper.tt_target_idc, "eu_west");
-
-        // Plain sessionid remains 100% backward-compatible.
-        let plain = TikTokCredentials::new("sess_plain_only", "");
-        assert_eq!(plain.session_id, "sess_plain_only");
-        assert!(plain.tt_target_idc.is_empty());
-        assert_eq!(plain.to_combined_zeroizing().as_str(), "sess_plain_only");
-
-        // Explicit tt_target_idc overrides embedded suffix when both are provided.
-        let explicit = TikTokCredentials::new("sess_override|old_idc", "new_idc");
-        assert_eq!(explicit.session_id, "sess_override");
-        assert_eq!(explicit.tt_target_idc, "new_idc");
+        pwd.zeroize();
+        assert!(pwd.is_empty());
     }
 
     #[test]
     fn bridge_token_generates_loads_and_rotates_64_hex_chars() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new().ok();
+        let Some(dir) = dir else {
+            panic!("failed to create tempdir");
+        };
         let path = dir.path().join(".bridge_token");
 
-        let t1 = load_or_create_bridge_token(&path).unwrap();
+        let t1 = load_or_create_bridge_token(&path).unwrap_or_else(|_| Zeroizing::new(String::new()));
         assert_eq!(t1.len(), 64);
         assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
 
-        let t1_reloaded = load_or_create_bridge_token(&path).unwrap();
+        let t1_reloaded = load_or_create_bridge_token(&path).unwrap_or_else(|_| Zeroizing::new(String::new()));
         assert_eq!(t1_reloaded.as_str(), t1.as_str());
 
-        let t2 = regenerate_bridge_token(&path).unwrap();
+        let t2 = regenerate_bridge_token(&path).unwrap_or_else(|_| Zeroizing::new(String::new()));
         assert_eq!(t2.len(), 64);
         assert_ne!(t2.as_str(), t1.as_str());
     }

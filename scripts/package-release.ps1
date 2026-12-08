@@ -1,7 +1,7 @@
 ﻿# TTL Smart Companion — Windows Portable Release Packager (x86_64)
-# Usage: .\scripts\package-release.ps1 [-Version "2.0.0"]
+# Usage: .\scripts\package-release.ps1 [-Version "2.1.0"]
 param(
-    [string]$Version = "2.0.0"
+    [string]$Version = "2.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,8 +53,13 @@ try {
     Copy-Item "addons\ja-zh-locales\manifest.json" (Join-Path $LocaleDst "manifest.json")
     Copy-Item -Recurse "addons\ja-zh-locales\locales" (Join-Path $LocaleDst "locales")
 
-    # Lightweight Chromium MV3 Browser Bridge extension
-    Copy-Item -Recurse "addons\browser-bridge-ext" (Join-Path $AddonsOut "browser-bridge-ext")
+    # Lightweight Chromium MV3 Live Center Browser Bridge extension v2.0.0 (clean bundle, no _metadata)
+    $ExtDst = Join-Path $AddonsOut "browser-bridge-ext"
+    New-Item -ItemType Directory -Path $ExtDst | Out-Null
+    $ExtFiles = @("manifest.json", "background.js", "content.js", "popup.html", "popup.js", "rules.json")
+    foreach ($f in $ExtFiles) {
+        Copy-Item "addons\browser-bridge-ext\$f" (Join-Path $ExtDst $f)
+    }
 
     # Optional Python bridge & Browser Bridge launcher scripts (./data/scripts/)
     $ScriptsOut = Join-Path $StageDir "data\scripts"

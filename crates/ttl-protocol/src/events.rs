@@ -433,6 +433,10 @@ pub enum ModerationActionKind {
     Unmute,
     /// Room ban.
     Ban,
+    /// Removal of a prior ban.
+    Unban,
+    /// Pin a comment in the live room.
+    Pin,
     /// Message clear.
     Clear,
     /// Flagged for review.

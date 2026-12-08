@@ -93,35 +93,46 @@ impl TtlApp {
                             .color(badge_color),
                     );
 
-                    // Compact Auth Mode Badge ([READ-ONLY] vs [BOT-AUTH]) with hover tooltip
-                    let (auth_key, auth_color, auth_tip_key) =
-                        if status.auth_mode.is_browser_bridge() || status.browser_bridge.is_ready() {
-                            (
-                                "toolbar.auth.browser_bridge",
-                                theme::ACCENT_SUCCESS,
-                                "toolbar.auth.tooltip_browser_bridge",
-                            )
-                        } else if status.auth_mode.is_authenticated() {
-                            (
-                                "toolbar.auth.authenticated",
-                                theme::ACCENT_SUCCESS,
-                                "toolbar.auth.tooltip_bot_auth",
-                            )
-                        } else {
-                            (
-                                "toolbar.auth.read_only",
-                                theme::TEXT_MUTED,
-                                "toolbar.auth.tooltip_readonly",
-                            )
-                        };
+                    // Direct 1-click Live Center Browser Bridge launcher + 3-state status pill
+                    if ui
+                        .button(
+                            RichText::new(self.i18n.t("toolbar.open_live_center"))
+                                .strong()
+                                .color(theme::ACCENT_SUCCESS),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_launch_live_center();
+                    }
+
+                    let bridge = &status.browser_bridge;
+                    let (lc_key, lc_color, lc_tip_key) = if bridge.connected && bridge.ready {
+                        (
+                            "toolbar.live_center.ready",
+                            theme::ACCENT_SUCCESS,
+                            "toolbar.live_center.tooltip_ready",
+                        )
+                    } else if bridge.connected {
+                        (
+                            "toolbar.live_center.no_live",
+                            theme::ACCENT_WARN,
+                            "toolbar.live_center.tooltip_no_live",
+                        )
+                    } else {
+                        (
+                            "toolbar.live_center.disconnected",
+                            theme::TEXT_MUTED,
+                            "toolbar.live_center.tooltip_disconnected",
+                        )
+                    };
                     ui.label(
-                        RichText::new(format!("[{}]", self.i18n.t(auth_key)))
+                        RichText::new(format!("[{}]", self.i18n.t(lc_key)))
                             .monospace()
                             .small()
                             .strong()
-                            .color(auth_color),
+                            .color(lc_color),
                     )
-                    .on_hover_text(self.i18n.t(auth_tip_key));
+                    .on_hover_text(self.i18n.t(lc_tip_key));
 
                     // Circuit Breaker Alert Pill when Open
                     if status.circuit_breaker_state.is_open() {

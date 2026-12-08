@@ -13,10 +13,16 @@ pub const BROWSER_BRIDGE_WS_PATH: &str = "/bridge";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeModActionKind {
-    /// Temporarily mute a viewer.
+    /// Temporarily or session-long mute a viewer.
     Mute,
-    /// Permanently ban a viewer.
+    /// Permanently ban/block a viewer from the LIVE.
     Ban,
+    /// Remove an active mute for a viewer.
+    Unmute,
+    /// Remove a prior ban/block for a viewer.
+    Unban,
+    /// Post and/or pin a comment in Live Center.
+    Pin,
 }
 
 /// Messages sent from the Rust core server to the Chromium MV3 Browser Bridge extension.
@@ -28,24 +34,31 @@ pub enum BridgeServerMessage {
         /// Correlation identifier.
         id: String,
     },
-    /// Post a chat message through the active TikTok Live composer DOM.
+    /// Post a chat message through the active TikTok Live Center composer DOM.
     SendChat {
         /// Correlation identifier.
         id: String,
         /// Chat text to send.
         text: String,
     },
-    /// Execute a moderation action via the TikTok Live page DOM (if supported).
+    /// Execute a moderation action via the TikTok Live Center DOM.
     ModAction {
         /// Correlation identifier.
         id: String,
-        /// Moderation action kind (`mute` or `ban`).
+        /// Moderation action kind (`mute`, `ban`, `unmute`, `unban`, or `pin`).
         action: BridgeModActionKind,
-        /// Target viewer username or identifier.
-        username: String,
-        /// Optional mute duration in seconds.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        duration_secs: Option<u32>,
+        /// Target viewer `@username` handle (required for `mute`, `ban`, `unmute`, `unban`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_user: Option<String>,
+        /// Optional viewer display nickname from CRM (helps match DOM rows displaying emojis/nicknames).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_nickname: Option<String>,
+        /// Optional mute duration in seconds (`30`, `60`, `300`, or `0` for Entire LIVE).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<i32>,
+        /// Optional comment text (used for `pin`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 
@@ -55,11 +68,11 @@ pub enum BridgeServerMessage {
 pub enum BridgeClientMessage {
     /// Initial handshake and periodic page readiness update from the content script.
     Hello {
-        /// Extension protocol version (e.g. `"1.0"`).
+        /// Extension protocol version (e.g. `"2.0.0"`).
         version: String,
-        /// Active TikTok Live page URL.
+        /// Active TikTok Live Center page URL.
         page_url: String,
-        /// `true` when the live chat composer is present and usable.
+        /// `true` when the Live Center chat composer is present and usable.
         ready: bool,
     },
     /// Heartbeat pong matching a prior [`BridgeServerMessage::Ping`].
@@ -77,6 +90,22 @@ pub enum BridgeClientMessage {
         #[serde(default)]
         error: Option<String>,
     },
+    /// DOM-observed chat message emitted by Live Center's `MutationObserver` for failover ingest.
+    DomChatEvent {
+        /// Viewer handle (`@username` or normalized handle).
+        user: String,
+        /// Viewer display nickname.
+        #[serde(default)]
+        nickname: String,
+        /// Observed chat message text.
+        text: String,
+        /// Unix timestamp in milliseconds when observed in DOM.
+        #[serde(default)]
+        timestamp: Option<i64>,
+        /// Whether the DOM row shows a TikTok moderator badge.
+        #[serde(default)]
+        is_mod: bool,
+    },
 }
 
 /// Observable Browser Bridge connection status exposed to the UI.
@@ -84,11 +113,11 @@ pub enum BridgeClientMessage {
 pub struct BrowserBridgeStatus {
     /// `true` when an authenticated MV3 extension WebSocket client is connected.
     pub connected: bool,
-    /// `true` when the connected client reported `hello.ready == true` on a TikTok Live page.
+    /// `true` when the connected client reported `hello.ready == true` on a Live Center page.
     pub ready: bool,
     /// Configured loopback port (`127.0.0.1:<port>`).
     pub port: u16,
-    /// Last reported TikTok Live page URL from the extension.
+    /// Last reported TikTok Live Center page URL from the extension.
     pub page_url: Option<String>,
     /// Last reported extension protocol version.
     pub extension_version: Option<String>,
@@ -124,8 +153,8 @@ mod tests {
             id: "p1".to_owned(),
         };
         assert_eq!(
-            serde_json::to_value(&ping).unwrap(),
-            serde_json::json!({"type": "ping", "id": "p1"})
+            serde_json::to_value(&ping).ok(),
+            Some(serde_json::json!({"type": "ping", "id": "p1"}))
         );
 
         let chat = BridgeServerMessage::SendChat {
@@ -133,50 +162,86 @@ mod tests {
             text: "hello".to_owned(),
         };
         assert_eq!(
-            serde_json::to_value(&chat).unwrap(),
-            serde_json::json!({"type": "send_chat", "id": "c1", "text": "hello"})
+            serde_json::to_value(&chat).ok(),
+            Some(serde_json::json!({"type": "send_chat", "id": "c1", "text": "hello"}))
         );
 
         let mod_act = BridgeServerMessage::ModAction {
             id: "m1".to_owned(),
             action: BridgeModActionKind::Mute,
-            username: "troll_user".to_owned(),
-            duration_secs: Some(300),
+            target_user: Some("troll_user".to_owned()),
+            target_nickname: Some("Troll 🔥".to_owned()),
+            duration_seconds: Some(300),
+            text: None,
         };
         assert_eq!(
-            serde_json::to_value(&mod_act).unwrap(),
-            serde_json::json!({
+            serde_json::to_value(&mod_act).ok(),
+            Some(serde_json::json!({
                 "type": "mod_action",
                 "id": "m1",
                 "action": "mute",
-                "username": "troll_user",
-                "duration_secs": 300
+                "target_user": "troll_user",
+                "target_nickname": "Troll 🔥",
+                "duration_seconds": 300
+            }))
+        );
+
+        let pin_act = BridgeServerMessage::ModAction {
+            id: "m2".to_owned(),
+            action: BridgeModActionKind::Pin,
+            target_user: None,
+            target_nickname: None,
+            duration_seconds: None,
+            text: Some("Bienvenidos al LIVE!".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_value(&pin_act).ok(),
+            Some(serde_json::json!({
+                "type": "mod_action",
+                "id": "m2",
+                "action": "pin",
+                "text": "Bienvenidos al LIVE!"
+            }))
+        );
+
+        let hello: Option<BridgeClientMessage> = serde_json::from_str(
+            r#"{"type":"hello","version":"2.0.0","page_url":"https://livecenter.tiktok.com/live_monitor?apply_mode=11","ready":true}"#,
+        )
+        .ok();
+        assert_eq!(
+            hello,
+            Some(BridgeClientMessage::Hello {
+                version: "2.0.0".to_owned(),
+                page_url: "https://livecenter.tiktok.com/live_monitor?apply_mode=11".to_owned(),
+                ready: true,
             })
         );
 
-        let hello: BridgeClientMessage = serde_json::from_str(
-            r#"{"type":"hello","version":"1.0","page_url":"https://www.tiktok.com/@creator/live","ready":true}"#,
+        let dom_ev: Option<BridgeClientMessage> = serde_json::from_str(
+            r#"{"type":"dom_chat_event","user":"alice_live","nickname":"Alice","text":"hola!","timestamp":1700000000000,"is_mod":true}"#,
         )
-        .unwrap();
+        .ok();
         assert_eq!(
-            hello,
-            BridgeClientMessage::Hello {
-                version: "1.0".to_owned(),
-                page_url: "https://www.tiktok.com/@creator/live".to_owned(),
-                ready: true,
-            }
+            dom_ev,
+            Some(BridgeClientMessage::DomChatEvent {
+                user: "alice_live".to_owned(),
+                nickname: "Alice".to_owned(),
+                text: "hola!".to_owned(),
+                timestamp: Some(1_700_000_000_000),
+                is_mod: true,
+            })
         );
 
-        let res: BridgeClientMessage =
+        let res: Option<BridgeClientMessage> =
             serde_json::from_str(r#"{"type":"action_result","id":"c1","ok":true,"error":null}"#)
-                .unwrap();
+                .ok();
         assert_eq!(
             res,
-            BridgeClientMessage::ActionResult {
+            Some(BridgeClientMessage::ActionResult {
                 id: "c1".to_owned(),
                 ok: true,
                 error: None,
-            }
+            })
         );
     }
 }

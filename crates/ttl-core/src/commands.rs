@@ -14,28 +14,25 @@ use ttl_automod::AutoModEngine;
 use ttl_obs::{ObsClient, ObsClientConfig, ObsClientEvent};
 use ttl_overlay_host::OverlayHostHandle;
 use ttl_protocol::{
-    AuthSessionMode, CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent, EventSource,
-    HealthSeverity, HealthSubsystem, ModerationActionEvent, ModerationActionKind,
-    ModerationActorType, ModerationStatus, ObsCommand, ObsConnectionState, OutboundAction,
-    OverlaySessionSource, RulesFile, StorageMode, SystemHealthEvent, TagSource, TikTokSignerMode,
+    CircuitBreakerState, ConnectionState, CoreCommand, CoreEvent, EventSource, HealthSeverity,
+    HealthSubsystem, ModerationActionEvent, ModerationActionKind, ModerationActorType,
+    ModerationStatus, ObsCommand, ObsConnectionState, OutboundAction, OverlaySessionSource,
+    RulesFile, StorageMode, SystemHealthEvent, TagSource, TikTokMuteDuration,
 };
-use ttl_storage::{
-    AppConfig, OsKeyringStore, TikTokCredentials, load_or_default_toml, write_toml_atomic,
-};
+use ttl_storage::{AppConfig, OsKeyringStore, load_or_default_toml, write_toml_atomic};
 use ttl_tiktok::{ActionDispatcher, IngestSession, PythonBridgeConfig};
 use zeroize::Zeroizing;
 
 use crate::bridge_server::BridgeRuntime;
 use crate::crm_sync::{CrmSyncState, is_crm_mutating_event};
 use crate::ingest_router::{
-    build_signature_provider, dispatch_rule_actions, emit_profile_switch,
-    resolve_python_bridge_script, sync_breaker_snapshot, sync_profile_snapshot,
-    sync_rule_executions,
+    dispatch_rule_actions, emit_profile_switch, resolve_python_bridge_script,
+    sync_breaker_snapshot, sync_profile_snapshot, sync_rule_executions,
 };
 use crate::kernel::{OBS_CMD_CHANNEL_CAPACITY, RouterContext};
 use crate::pipeline::{
     ModerationRecordInput, PipelineModContext, enrich_event_with_crm, execute_outbound_or_block,
-    record_and_emit_moderation, run_automod_pipeline,
+    record_and_emit_moderation, run_automod_pipeline, try_execute_local_broadcaster_command,
 };
 use crate::profiles::ProfileEngine;
 use crate::recorder::SessionRecorder;
@@ -53,7 +50,6 @@ pub(crate) struct RouterState<'a> {
     pub recorder: &'a mut Option<SessionRecorder>,
     pub active_replay_cancel: &'a mut Option<CancellationToken>,
     pub active_ingest_cancel: &'a mut Option<CancellationToken>,
-    pub active_tiktok_creds: &'a mut Option<TikTokCredentials>,
     pub active_dispatcher: &'a mut Option<Arc<ActionDispatcher>>,
     pub bridge_runtime: &'a BridgeRuntime,
     pub active_obs_cancel: &'a mut Option<CancellationToken>,
@@ -80,6 +76,7 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
             let ingest_cancel = state.ctx.cancel.child_token();
             *state.active_ingest_cancel = Some(ingest_cancel.clone());
             *state.active_room_handle = room_handle.clone();
+            state.automod.set_broadcaster_handle(room_handle.clone());
             if let Ok(mut guard) = state.ctx.status.write() {
                 guard.active_room_handle = Some(room_handle.clone());
             }
@@ -87,53 +84,17 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
             let ev_tx = state.ingest_tx.clone();
             let st_tx = state.state_tx.clone();
 
-            if state.ctx.custom_signer.is_none()
-                && state.ctx.signer_mode == TikTokSignerMode::PythonBridge
-            {
-                let api_key = state
-                    .ctx
-                    .signer_api_key
-                    .as_ref()
-                    .filter(|k| !k.is_empty())
-                    .map(|k| Zeroizing::new(k.as_str().to_owned()));
-                let bridge_config = PythonBridgeConfig {
-                    script_path: resolve_python_bridge_script(&state.ctx.paths),
-                    python_executable: None,
-                    api_key,
-                };
-                let session = IngestSession::new_read_only(state.ctx.ingest_config.clone());
-                state.child_tasks.spawn(async move {
-                    session
-                        .run_python_bridge(room_handle, bridge_config, ev_tx, st_tx, ingest_cancel)
-                        .await;
-                });
-            } else {
-                let signer = state.ctx.custom_signer.clone().unwrap_or_else(|| {
-                    build_signature_provider(
-                        state.ctx.signer_mode,
-                        &state.ctx.signer_url,
-                        state.ctx.signer_api_key.as_ref(),
-                        state.active_tiktok_creds.as_ref(),
-                    )
-                });
-                let ingest_cfg = state.ctx.ingest_config.clone();
-                if let Some(dispatcher) = state.active_dispatcher.as_ref() {
-                    let session =
-                        IngestSession::new_authenticated(ingest_cfg, Arc::clone(dispatcher));
-                    state.child_tasks.spawn(async move {
-                        session
-                            .run(room_handle, signer, ev_tx, st_tx, ingest_cancel)
-                            .await;
-                    });
-                } else {
-                    let session = IngestSession::new_read_only(ingest_cfg);
-                    state.child_tasks.spawn(async move {
-                        session
-                            .run(room_handle, signer, ev_tx, st_tx, ingest_cancel)
-                            .await;
-                    });
-                }
-            }
+            let bridge_config = PythonBridgeConfig {
+                script_path: resolve_python_bridge_script(&state.ctx.paths),
+                python_executable: None,
+                api_key: None,
+            };
+            let session = IngestSession::new_read_only(state.ctx.ingest_config.clone());
+            state.child_tasks.spawn(async move {
+                session
+                    .run_python_bridge(room_handle, bridge_config, ev_tx, st_tx, ingest_cancel)
+                    .await;
+            });
         }
         CoreCommand::DisconnectTikTok => {
             if let Some(prev) = state.active_ingest_cancel.take() {
@@ -146,27 +107,15 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                 guard.active_room_id = None;
             }
         }
-        CoreCommand::UpdateSignerUrl { signer_url } => {
-            state.ctx.signer_url = signer_url.clone();
-            if let Ok(mut guard) = state.ctx.status.write() {
-                guard.signer_url = signer_url;
-            }
-        }
-        CoreCommand::UpdateSignerSettings { mode, signer_url } => {
-            state.ctx.signer_mode = mode;
-            state.ctx.signer_url = signer_url.clone();
-            if let Ok(mut guard) = state.ctx.status.write() {
-                guard.signer_mode = mode;
-                guard.signer_url = signer_url.clone();
-            }
+        CoreCommand::UpdateModerationConfig { config } => {
+            state.automod.update_moderation_config(config.clone());
             if state.ctx.storage.mode() == StorageMode::ReadWrite {
                 let config_path = state.ctx.paths.config_path();
                 let mut persisted: AppConfig =
                     load_or_default_toml(&config_path).unwrap_or_default();
-                persisted.signer_mode = mode;
-                persisted.signer_url = signer_url;
+                persisted.moderation = config;
                 if let Err(err) = write_toml_atomic(&config_path, &persisted) {
-                    warn!(error = %err, "Failed persisting signer settings to config.toml");
+                    warn!(error = %err, "Failed persisting moderation config to config.toml");
                 }
             }
         }
@@ -441,6 +390,19 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                     let effective = state
                         .bridge_runtime
                         .effective_dispatcher(state.active_dispatcher);
+                    let viewer_profile = state
+                        .ctx
+                        .storage
+                        .get_viewer_profile(entry.target_user_id.clone())
+                        .await
+                        .ok()
+                        .flatten();
+                    let target_username = viewer_profile.as_ref().map(|p| p.summary.username.clone());
+                    let target_nickname = viewer_profile
+                        .as_ref()
+                        .map(|p| p.summary.display_name.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     if entry.action == ModerationActionKind::Mute
                         && let Some(dispatcher) = effective
                         && let Err(err) = dispatcher
@@ -448,6 +410,8 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                                 state.active_room_id.as_deref(),
                                 OutboundAction::UnmuteUser {
                                     target_user_id: entry.target_user_id.clone(),
+                                    target_username,
+                                    target_nickname,
                                 },
                             )
                             .await
@@ -520,6 +484,33 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
             let effective = state
                 .bridge_runtime
                 .effective_dispatcher(state.active_dispatcher);
+
+            // Intercept broadcaster moderation commands typed directly in ttl-app's chat box
+            // and execute them immediately via mod_cmd + Browser Bridge.
+            let intercepted = {
+                let mut mod_ctx = PipelineModContext {
+                    automod: state.automod,
+                    storage: &state.ctx.storage,
+                    dispatcher: effective,
+                    bus: &state.ctx.bus,
+                    session_id: state.ctx.bus.session_id(),
+                    session_started_at: state.session_started_at,
+                    room_id: state.active_room_id.as_deref(),
+                    source: EventSource::Live,
+                    troll_strike_threshold: state.ctx.auto_tags.troll_strike_threshold,
+                };
+                try_execute_local_broadcaster_command(
+                    &mut mod_ctx,
+                    state.active_room_handle,
+                    trimmed,
+                )
+                .await
+            };
+            if intercepted {
+                sync_breaker_snapshot(effective, &state.ctx.status);
+                return false;
+            }
+
             let (status, err_detail) = execute_outbound_or_block(
                 effective,
                 state.active_room_id.as_deref(),
@@ -550,16 +541,44 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
             duration_sec,
             reason,
         } => {
+            let viewer_profile = state
+                .ctx
+                .storage
+                .get_viewer_profile(target_user_id.clone())
+                .await
+                .ok()
+                .flatten();
+            let target_username = viewer_profile.as_ref().map(|p| p.summary.username.clone());
+            let target_nickname = viewer_profile
+                .as_ref()
+                .map(|p| p.summary.display_name.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let normalized_dur = duration_sec.map(|s| TikTokMuteDuration::from_seconds(s).as_seconds());
             let outbound = match action {
                 ModerationActionKind::Mute => Some(OutboundAction::MuteUser {
                     target_user_id: target_user_id.clone(),
-                    duration_sec: duration_sec.unwrap_or(300),
+                    target_username,
+                    target_nickname,
+                    duration_sec: normalized_dur.unwrap_or(300),
                 }),
                 ModerationActionKind::Unmute => Some(OutboundAction::UnmuteUser {
                     target_user_id: target_user_id.clone(),
+                    target_username,
+                    target_nickname,
                 }),
                 ModerationActionKind::Ban => Some(OutboundAction::BanUser {
                     target_user_id: target_user_id.clone(),
+                    target_username,
+                    target_nickname,
+                }),
+                ModerationActionKind::Unban => Some(OutboundAction::UnbanUser {
+                    target_user_id: target_user_id.clone(),
+                    target_username,
+                    target_nickname,
+                }),
+                ModerationActionKind::Pin => Some(OutboundAction::PinComment {
+                    text: reason.clone(),
                 }),
                 ModerationActionKind::Clear
                 | ModerationActionKind::Flag
@@ -592,7 +611,7 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                     actor_type: ModerationActorType::StreamerUi,
                     target_user_id,
                     action,
-                    duration_sec,
+                    duration_sec: normalized_dur,
                     reason,
                     trigger_message_id: None,
                     status,
@@ -600,27 +619,6 @@ pub(crate) async fn handle_core_command(state: &mut RouterState<'_>, cmd: CoreCo
                 },
             )
             .await;
-        }
-        CoreCommand::DisableAuthenticatedSession => {
-            *state.active_dispatcher = None;
-            *state.active_tiktok_creds = None;
-            if let Ok(mut guard) = state.ctx.status.write() {
-                guard.auth_mode = if guard.browser_bridge.is_ready() {
-                    AuthSessionMode::BrowserBridge
-                } else {
-                    AuthSessionMode::ReadOnly
-                };
-                guard.circuit_breaker_state = CircuitBreakerState::Closed;
-            }
-            state.ctx.bus.emit(
-                EventSource::Synthetic,
-                CoreEvent::SystemHealth(Box::new(SystemHealthEvent {
-                    subsystem: HealthSubsystem::TikTokIngest,
-                    severity: HealthSeverity::Info,
-                    code: "AUTH_MODE_DISABLED".to_owned(),
-                    message: "Reverted to Read-Only ingestion mode.".to_owned(),
-                })),
-            );
         }
         CoreCommand::RegenerateBridgeToken => {
             state.bridge_runtime.rotate_token(

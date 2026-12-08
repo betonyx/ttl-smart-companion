@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # TTL Smart Companion — Linux Portable Release Packager (x86_64)
-# Usage: ./scripts/package-release.sh [2.0.0]
+# Usage: ./scripts/package-release.sh [2.1.0]
 set -euo pipefail
 
-VERSION="${1:-2.0.0}"
+VERSION="${1:-2.1.0}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -44,8 +44,12 @@ mkdir -p "$LOCALE_DST"
 cp "addons/ja-zh-locales/manifest.json" "$LOCALE_DST/manifest.json"
 cp -r "addons/ja-zh-locales/locales" "$LOCALE_DST/locales"
 
-# Lightweight Chromium MV3 Browser Bridge extension
-cp -r "addons/browser-bridge-ext" "$STAGE_DIR/data/addons/browser-bridge-ext"
+# Lightweight Chromium MV3 Live Center Browser Bridge extension v2.0.0 (clean bundle, no _metadata)
+EXT_DST="$STAGE_DIR/data/addons/browser-bridge-ext"
+mkdir -p "$EXT_DST"
+for f in manifest.json background.js content.js popup.html popup.js rules.json; do
+  cp "addons/browser-bridge-ext/$f" "$EXT_DST/$f"
+done
 
 # Optional Python bridge & Browser Bridge launcher scripts (./data/scripts/)
 mkdir -p "$STAGE_DIR/data/scripts"

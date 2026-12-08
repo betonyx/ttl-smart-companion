@@ -1,19 +1,26 @@
-//! Settings modal window (TikTok connection mode, Browser Bridge, and optional auth).
+//! Settings modal window, Live / Moderation browser auto-launcher, and extension auto-sync.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use egui::RichText;
-use ttl_protocol::{AuthBackend, CoreCommand, TikTokSignerMode};
-use ttl_storage::{
-    DEFAULT_SIGNER_URL, EncryptedVault, OsKeyringStore, SignerApiKey, TikTokCredentials,
-};
-use zeroize::Zeroize;
+use ttl_protocol::CoreCommand;
+use ttl_storage::DataPaths;
 
 use crate::app::TtlApp;
 use crate::theme;
 
-const DEFAULT_BRIDGE_LAUNCH_URL: &str =
-    "https://livecenter.tiktok.com/live_monitor?apply_mode=11";
+const LIVE_CENTER_BASE_URL: &str = "https://livecenter.tiktok.com/live_monitor?apply_mode=11";
+const TIKTOK_LIVE_BASE_PREFIX: &str = "https://www.tiktok.com/@";
+const EXTENSION_FILES: &[&str] = &[
+    "manifest.json",
+    "background.js",
+    "content.js",
+    "popup.html",
+    "popup.js",
+    "rules.json",
+];
 
 #[cfg(any(windows, test))]
 const WINDOWS_BROWSER_RELATIVE_PATHS: &[&str] = &[
@@ -35,16 +42,23 @@ fn detect_windows_browser_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn format_browser_command_token(path: &std::path::Path) -> String {
-    let raw = path.display().to_string();
-    if raw.contains(' ') {
-        format!("\"{raw}\"")
-    } else {
-        raw
+fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for bin in candidates {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
+    None
 }
 
-fn detect_chromium_browser() -> String {
+/// Auto-detects an installed Chromium browser (`brave.exe`, `msedge.exe`, `chrome.exe` on Windows;
+/// `brave-browser`, `microsoft-edge`, `google-chrome`, `chromium` on Linux/macOS).
+#[must_use]
+pub(crate) fn detect_chromium_browser_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"]
@@ -54,42 +68,184 @@ fn detect_chromium_browser() -> String {
             .map(PathBuf::from)
             .collect();
         if let Some(found) = detect_windows_browser_in_roots(&roots) {
-            return format_browser_command_token(&found);
+            return Some(found);
         }
-        "msedge".to_owned()
+        find_in_path(&["brave.exe", "msedge.exe", "chrome.exe"])
     }
 
     #[cfg(not(windows))]
     {
-        let candidates = [
+        find_in_path(&[
             "brave-browser",
             "brave",
             "microsoft-edge",
             "google-chrome",
             "chromium",
             "chromium-browser",
-        ];
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for bin in candidates {
-                for dir in std::env::split_paths(&path_var) {
-                    let candidate = dir.join(bin);
-                    if candidate.is_file() {
-                        return bin.to_owned();
-                    }
-                }
-            }
-        }
-        "chromium".to_owned()
+        ])
     }
 }
 
-fn build_bridge_launch_command(browser_bin: &str) -> String {
+fn format_browser_command_token(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.contains(' ') {
+        format!("\"{raw}\"")
+    } else {
+        raw
+    }
+}
+
+/// Normalizes an optional TikTok handle (strips whitespace and leading `@`).
+fn clean_room_handle(room_handle: Option<&str>) -> Option<String> {
+    let raw = room_handle?.trim().trim_start_matches('@').trim();
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+/// Builds the auto-pairing browser URL containing `#ttl_port=<PORT>&ttl_token=<TOKEN>`.
+///
+/// Targets `https://www.tiktok.com/@<handle>/live#...` when a valid handle is available
+/// (real per-user moderation UI), falling back to Live Center only when no handle is entered.
+#[must_use]
+pub(crate) fn build_live_center_pairing_url(
+    port: u16,
+    token: &str,
+    room_handle: Option<&str>,
+) -> String {
+    if let Some(handle) = clean_room_handle(room_handle) {
+        format!("{TIKTOK_LIVE_BASE_PREFIX}{handle}/live#ttl_port={port}&ttl_token={token}")
+    } else {
+        format!("{LIVE_CENTER_BASE_URL}#ttl_port={port}&ttl_token={token}")
+    }
+}
+
+fn build_bridge_launch_command(
+    browser_bin: &str,
+    port: u16,
+    token: &str,
+    room_handle: Option<&str>,
+) -> String {
+    let url = build_live_center_pairing_url(port, token, room_handle);
     format!(
-        "{browser_bin} --app={DEFAULT_BRIDGE_LAUNCH_URL} --user-data-dir=./data/browser_bot --load-extension=./data/addons/browser-bridge-ext"
+        "{browser_bin} --app=\"{url}\" --user-data-dir=\"./data/browser_bot\" --load-extension=\"./data/addons/browser-bridge-ext\""
     )
 }
 
+/// Locates the source `addons/browser-bridge-ext` directory in a dev checkout or next to the exe.
+fn find_source_extension_dir() -> Option<PathBuf> {
+    let dev_path = PathBuf::from("addons").join("browser-bridge-ext");
+    if dev_path.join("manifest.json").is_file() {
+        return Some(dev_path);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let sibling = exe_dir.join("addons").join("browser-bridge-ext");
+        if sibling.join("manifest.json").is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+/// Auto-syncs `addons/browser-bridge-ext` into `./data/addons/browser-bridge-ext` whenever
+/// missing or outdated so dev builds and packaged releases always load v2.0.0 cleanly.
+pub(crate) fn sync_browser_bridge_extension(paths: &DataPaths) {
+    let Some(src_dir) = find_source_extension_dir() else {
+        return;
+    };
+    let dst_dir = paths.browser_bridge_ext_dir();
+    if src_dir == dst_dir {
+        return;
+    }
+
+    let _ = fs::create_dir_all(&dst_dir);
+    for file_name in EXTENSION_FILES {
+        let src_file = src_dir.join(file_name);
+        if !src_file.is_file() {
+            continue;
+        }
+        let dst_file = dst_dir.join(file_name);
+        let needs_copy = match (fs::read(&src_file), fs::read(&dst_file)) {
+            (Ok(src_bytes), Ok(dst_bytes)) => src_bytes != dst_bytes,
+            (Ok(_), Err(_)) => true,
+            (Err(_), _) => false,
+        };
+        if needs_copy {
+            let _ = fs::copy(&src_file, &dst_file);
+        }
+    }
+}
+
+/// Launches the isolated TikTok Live / Moderation Chromium app window with auto-pairing hash and MV3 extension.
+pub(crate) fn launch_live_center_browser(
+    paths: &DataPaths,
+    port: u16,
+    token: &str,
+    room_handle: Option<&str>,
+) -> Result<String, String> {
+    sync_browser_bridge_extension(paths);
+
+    let browser_path = detect_chromium_browser_path().ok_or_else(|| {
+        "No Chromium browser (Brave, Edge, or Chrome) was found on this system.".to_owned()
+    })?;
+
+    let profile_dir = paths.root().join("browser_bot");
+    let _ = fs::create_dir_all(&profile_dir);
+    let ext_dir = paths.browser_bridge_ext_dir();
+
+    let url = build_live_center_pairing_url(port, token, room_handle);
+    let mut cmd = Command::new(&browser_path);
+    cmd.arg(format!("--app={url}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--load-extension={}", ext_dir.display()));
+
+    cmd.spawn()
+        .map_err(|err| format!("Failed launching {}: {err}", browser_path.display()))?;
+
+    let browser_name = browser_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Chromium");
+    if let Some(handle) = clean_room_handle(room_handle) {
+        Ok(format!(
+            "Live / Moderación (@{handle}) abierto en {browser_name} (auto-pairing activo)"
+        ))
+    } else {
+        Ok(format!(
+            "Live Center abierto en {browser_name} (auto-pairing activo)"
+        ))
+    }
+}
+
 impl TtlApp {
+    fn preferred_bridge_room_handle(&self, status: &ttl_core::CoreStatusSnapshot) -> Option<String> {
+        clean_room_handle(status.active_room_handle.as_deref())
+            .or_else(|| clean_room_handle(Some(self.room_handle_input.as_str())))
+    }
+
+    pub(crate) fn trigger_launch_live_center(&mut self) {
+        let status = self.core.status_snapshot();
+        let token = self.core.browser_bridge_token();
+        let handle = self.preferred_bridge_room_handle(&status);
+        match launch_live_center_browser(
+            self.core.paths(),
+            status.browser_bridge.port,
+            token.as_str(),
+            handle.as_deref(),
+        ) {
+            Ok(msg) => self.status_toast = Some(msg),
+            Err(err) => self.status_toast = Some(err),
+        }
+    }
+
     pub(crate) fn render_settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings_window {
             return;
@@ -104,182 +260,24 @@ impl TtlApp {
             .resizable(false)
             .default_width(460.0)
             .show(ctx, |ui| {
-                // TikTok Connection Provider Section
+                // 1. Primary Ingest Engine (PythonBridge TikTokLive v7 + DOM Failover)
                 ui.label(
-                    RichText::new(self.i18n.t("settings.signer.section"))
+                    RichText::new(self.i18n.t("settings.ingest.section"))
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
-
-                let prev_mode = self.signer_mode_draft;
-                ui.vertical(|ui| {
-                    ui.radio_value(
-                        &mut self.signer_mode_draft,
-                        TikTokSignerMode::DirectLocal,
-                        self.i18n.t("settings.signer.mode_direct"),
-                    );
-                    ui.radio_value(
-                        &mut self.signer_mode_draft,
-                        TikTokSignerMode::EulerStream,
-                        self.i18n.t("settings.signer.mode_eulerstream"),
-                    );
-                    ui.radio_value(
-                        &mut self.signer_mode_draft,
-                        TikTokSignerMode::CustomSigner,
-                        self.i18n.t("settings.signer.mode_custom"),
-                    );
-                    ui.radio_value(
-                        &mut self.signer_mode_draft,
-                        TikTokSignerMode::PythonBridge,
-                        self.i18n.t("settings.signer.mode_python_bridge"),
-                    );
-                });
-
-                if self.signer_mode_draft != prev_mode {
-                    if self.signer_mode_draft == TikTokSignerMode::EulerStream
-                        && (self.signer_url_input.trim().is_empty()
-                            || self
-                                .signer_url_input
-                                .contains("tiktok.eulerstream.com/webcast/fetch"))
-                    {
-                        self.signer_url_input = DEFAULT_SIGNER_URL.to_owned();
-                    }
-                    self.sync_signer_settings();
-                }
-
-                ui.add_space(6.0);
-                if self.signer_mode_draft == TikTokSignerMode::DirectLocal {
-                    ui.label(
-                        RichText::new(self.i18n.t("settings.signer.direct_note"))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    if self.signer_mode_draft == TikTokSignerMode::PythonBridge {
-                        ui.label(
-                            RichText::new(self.i18n.t("settings.signer.python_bridge_note"))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-                    } else {
-                        // Signer Endpoint URL
-                        ui.label(
-                            RichText::new(self.i18n.t("toolbar.signer_url"))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.signer_url_input)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(6.0);
-                    }
-
-                    // Secure Signer API Key (stored strictly in OS Keyring / Encrypted Vault)
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(self.i18n.t("settings.signer.api_key"))
-                                .small()
-                                .color(theme::TEXT_MUTED),
-                        );
-                        let (badge_key, badge_color) = if status.has_signer_api_key {
-                            ("settings.signer.key_stored", theme::ACCENT_SUCCESS)
-                        } else {
-                            ("settings.signer.key_not_set", theme::TEXT_MUTED)
-                        };
-                        ui.label(
-                            RichText::new(format!("[{}]", self.i18n.t(badge_key)))
-                                .monospace()
-                                .small()
-                                .strong()
-                                .color(badge_color),
-                        );
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.signer_api_key_draft)
-                            .password(true)
-                            .hint_text(self.i18n.t("settings.signer.api_key_placeholder"))
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(self.i18n.t("settings.signer.save_key")).clicked() {
-                            let api_key = SignerApiKey::new(self.signer_api_key_draft.clone());
-                            if api_key.is_empty() {
-                                self.status_toast = Some(
-                                    self.i18n.t("settings.signer.key_empty_error").to_owned(),
-                                );
-                            } else {
-                                let save_res = match self.auth_backend_draft {
-                                    AuthBackend::OsKeyring => {
-                                        OsKeyringStore::default().save_signer_api_key(&api_key)
-                                    }
-                                    AuthBackend::EncryptedVault => {
-                                        let vault =
-                                            EncryptedVault::new(self.core.paths().vault_file());
-                                        vault.save_signer_api_key(
-                                            &api_key,
-                                            &self.auth_vault_passphrase_draft,
-                                        )
-                                    }
-                                };
-                                match save_res {
-                                    Ok(()) => {
-                                        let _ = self.core.try_set_signer_api_key(Some(api_key));
-                                        self.sync_signer_settings();
-                                        self.signer_api_key_draft.zeroize();
-                                        self.status_toast = Some(
-                                            self.i18n.t("settings.signer.key_saved").to_owned(),
-                                        );
-                                    }
-                                    Err(err) => {
-                                        self.status_toast = Some(err.to_string());
-                                    }
-                                }
-                            }
-                        }
-
-                        if status.has_signer_api_key
-                            && ui.button(self.i18n.t("settings.signer.clear_key")).clicked()
-                        {
-                            let clear_res = match self.auth_backend_draft {
-                                AuthBackend::OsKeyring => {
-                                    OsKeyringStore::default().clear_signer_api_key()
-                                }
-                                AuthBackend::EncryptedVault => {
-                                    let vault = EncryptedVault::new(self.core.paths().vault_file());
-                                    vault.clear_signer_api_key(&self.auth_vault_passphrase_draft)
-                                }
-                            };
-                            match clear_res {
-                                Ok(()) => {
-                                    let _ = self.core.try_set_signer_api_key(None);
-                                    self.signer_api_key_draft.zeroize();
-                                    self.status_toast = Some(
-                                        self.i18n.t("settings.signer.key_cleared").to_owned(),
-                                    );
-                                }
-                                Err(err) => {
-                                    self.status_toast = Some(err.to_string());
-                                }
-                            }
-                        }
-                    });
-                }
-
-                ui.add_space(6.0);
-                if ui.button(self.i18n.t("toolbar.save_settings")).clicked() {
-                    self.sync_signer_settings();
-                    self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
-                }
+                ui.label(
+                    RichText::new(self.i18n.t("settings.ingest.note"))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
 
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Browser Bridge Section (Low-RAM MV3 Extension)
+                // 2. Zero-Config Live Center Browser Bridge Section
                 let bridge = &status.browser_bridge;
                 ui.horizontal(|ui| {
                     ui.label(
@@ -287,10 +285,12 @@ impl TtlApp {
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    let (st_key, st_color) = if bridge.is_ready() {
-                        ("settings.bridge.status_connected", theme::ACCENT_SUCCESS)
+                    let (st_key, st_color) = if bridge.connected && bridge.ready {
+                        ("toolbar.live_center.ready", theme::ACCENT_SUCCESS)
+                    } else if bridge.connected {
+                        ("toolbar.live_center.no_live", theme::ACCENT_WARN)
                     } else {
-                        ("settings.bridge.status_waiting", theme::ACCENT_WARN)
+                        ("toolbar.live_center.disconnected", theme::TEXT_MUTED)
                     };
                     ui.label(
                         RichText::new(format!("[{}]", self.i18n.t(st_key)))
@@ -305,7 +305,20 @@ impl TtlApp {
                         .small()
                         .color(theme::TEXT_MUTED),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+
+                if ui
+                    .button(
+                        RichText::new(self.i18n.t("toolbar.open_live_center"))
+                            .strong()
+                            .color(theme::ACCENT_SUCCESS),
+                    )
+                    .clicked()
+                {
+                    self.trigger_launch_live_center();
+                }
+
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -357,192 +370,20 @@ impl TtlApp {
                         .button(self.i18n.t("settings.bridge.copy_launch"))
                         .clicked()
                     {
-                        let browser_bin = detect_chromium_browser();
-                        let cmd = build_bridge_launch_command(&browser_bin);
+                        let browser_bin = detect_chromium_browser_path()
+                            .map(|p| format_browser_command_token(&p))
+                            .unwrap_or_else(|| "msedge".to_owned());
+                        let tok = self.core.browser_bridge_token();
+                        let handle = self.preferred_bridge_room_handle(&status);
+                        let cmd = build_bridge_launch_command(
+                            &browser_bin,
+                            bridge.port,
+                            tok.as_str(),
+                            handle.as_deref(),
+                        );
                         ctx.copy_text(cmd);
                         self.status_toast =
                             Some(self.i18n.t("settings.bridge.launch_copied").to_owned());
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Authenticated Actions Section (R.01 / R.02)
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.i18n.t("settings.auth.section"))
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    let (mode_key, mode_color) = if status.auth_mode.is_authenticated() {
-                        ("toolbar.auth.authenticated", theme::ACCENT_SUCCESS)
-                    } else {
-                        ("toolbar.auth.read_only", theme::TEXT_MUTED)
-                    };
-                    ui.label(
-                        RichText::new(format!("[{}]", self.i18n.t(mode_key)))
-                            .monospace()
-                            .small()
-                            .strong()
-                            .color(mode_color),
-                    );
-                });
-                ui.label(
-                    RichText::new(self.i18n.t("settings.auth.security_note"))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-
-                // Backend Selector
-                ui.label(
-                    RichText::new(self.i18n.t("settings.auth.backend"))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut self.auth_backend_draft,
-                        AuthBackend::OsKeyring,
-                        self.i18n.t("settings.auth.backend_keyring"),
-                    );
-                    ui.radio_value(
-                        &mut self.auth_backend_draft,
-                        AuthBackend::EncryptedVault,
-                        self.i18n.t("settings.auth.backend_vault"),
-                    );
-                });
-                ui.add_space(6.0);
-
-                // Masked Credential Inputs
-                ui.label(
-                    RichText::new(self.i18n.t("settings.auth.session_id"))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.auth_session_id_draft)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-
-                ui.label(
-                    RichText::new(self.i18n.t("settings.auth.target_idc"))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.auth_target_idc_draft)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
-
-                if self.auth_backend_draft == AuthBackend::EncryptedVault {
-                    ui.label(
-                        RichText::new(self.i18n.t("settings.auth.passphrase"))
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.auth_vault_passphrase_draft)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(
-                            RichText::new(self.i18n.t("settings.auth.save_enable"))
-                                .strong()
-                                .color(theme::ACCENT_SUCCESS),
-                        )
-                        .clicked()
-                    {
-                        let raw_sid = self.auth_session_id_draft.trim();
-                        let raw_idc = self.auth_target_idc_draft.trim();
-                        let (parsed_sid, parsed_idc) =
-                            if raw_idc.is_empty() && raw_sid.contains('|') {
-                                let mut parts = raw_sid.splitn(2, '|');
-                                let s = parts.next().unwrap_or_default().trim().to_owned();
-                                let i = parts.next().unwrap_or_default().trim().to_owned();
-                                (s, i)
-                            } else {
-                                (raw_sid.to_owned(), raw_idc.to_owned())
-                            };
-                        let creds = TikTokCredentials::new(parsed_sid, parsed_idc);
-                        let save_res = match self.auth_backend_draft {
-                            AuthBackend::OsKeyring => OsKeyringStore::default().save(&creds),
-                            AuthBackend::EncryptedVault => {
-                                let vault = EncryptedVault::new(self.core.paths().vault_file());
-                                vault.save(&creds, &self.auth_vault_passphrase_draft)
-                            }
-                        };
-                        match save_res {
-                            Ok(()) => {
-                                self.config.auth_enabled = true;
-                                self.config.auth_backend = self.auth_backend_draft;
-                                self.persist_config_if_writable();
-                                let _ = self
-                                    .core
-                                    .try_activate_authenticated_session(self.auth_backend_draft, creds);
-                                self.zeroize_auth_drafts();
-                                self.status_toast =
-                                    Some(self.i18n.t("toolbar.auth.authenticated").to_owned());
-                            }
-                            Err(err) => {
-                                self.status_toast = Some(err.to_string());
-                            }
-                        }
-                    }
-
-                    let vault = EncryptedVault::new(self.core.paths().vault_file());
-                    if self.auth_backend_draft == AuthBackend::EncryptedVault && vault.exists()
-                        && ui.button(self.i18n.t("settings.auth.unlock_vault")).clicked()
-                    {
-                        match vault.load(&self.auth_vault_passphrase_draft) {
-                            Ok(creds) => {
-                                self.config.auth_enabled = true;
-                                self.config.auth_backend = AuthBackend::EncryptedVault;
-                                self.persist_config_if_writable();
-                                let _ = self.core.try_activate_authenticated_session(
-                                    AuthBackend::EncryptedVault,
-                                    creds,
-                                );
-                                if let Ok(Some(api_key)) =
-                                    vault.load_signer_api_key(&self.auth_vault_passphrase_draft)
-                                {
-                                    let _ = self.core.try_set_signer_api_key(Some(api_key));
-                                }
-                                self.zeroize_auth_drafts();
-                                self.status_toast =
-                                    Some(self.i18n.t("toolbar.auth.authenticated").to_owned());
-                            }
-                            Err(err) => {
-                                self.status_toast = Some(err.to_string());
-                            }
-                        }
-                    }
-
-                    if status.auth_mode.is_authenticated()
-                        && ui
-                            .button(
-                                RichText::new(self.i18n.t("settings.auth.disable"))
-                                    .color(theme::ACCENT_WARN),
-                            )
-                            .clicked()
-                    {
-                        self.config.auth_enabled = false;
-                        self.persist_config_if_writable();
-                        let _ = self
-                            .core
-                            .try_send_command(CoreCommand::DisableAuthenticatedSession);
-                        self.zeroize_auth_drafts();
-                        self.status_toast =
-                            Some(self.i18n.t("toolbar.auth.read_only").to_owned());
                     }
                 });
 
@@ -552,9 +393,6 @@ impl TtlApp {
                 }
             });
 
-        if !open {
-            self.zeroize_auth_drafts();
-        }
         self.show_settings_window = open;
     }
 }
@@ -597,11 +435,27 @@ mod tests {
     }
 
     #[test]
-    fn launch_command_defaults_to_live_center_monitor() {
-        let cmd = build_bridge_launch_command(
+    fn launch_command_prefers_tiktok_live_url_and_falls_back_to_live_center() {
+        let cmd_with_handle = build_bridge_launch_command(
             "\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\"",
+            17846,
+            "deadbeef",
+            Some("@creator_live"),
         );
-        assert!(cmd.contains("--app=https://livecenter.tiktok.com/live_monitor?apply_mode=11"));
-        assert!(cmd.contains("--load-extension=./data/addons/browser-bridge-ext"));
+        assert!(cmd_with_handle.contains(
+            "--app=\"https://www.tiktok.com/@creator_live/live#ttl_port=17846&ttl_token=deadbeef\""
+        ));
+        assert!(cmd_with_handle.contains("--user-data-dir=\"./data/browser_bot\""));
+        assert!(cmd_with_handle.contains("--load-extension=\"./data/addons/browser-bridge-ext\""));
+
+        let cmd_fallback = build_bridge_launch_command(
+            "msedge",
+            17846,
+            "deadbeef",
+            Some("   "),
+        );
+        assert!(cmd_fallback.contains(
+            "--app=\"https://livecenter.tiktok.com/live_monitor?apply_mode=11#ttl_port=17846&ttl_token=deadbeef\""
+        ));
     }
 }

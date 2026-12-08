@@ -7,7 +7,7 @@ use crate::audio::{AudioAliasBinding, TtsPriority};
 use crate::automation::{AutomationRule, ContextProfileConfig};
 use crate::crm::ViewerQuery;
 use crate::events::{ModerationActionKind, ViewerId};
-use crate::moderation::{AutoModConfig, CustomCommandConfig, TikTokSignerMode};
+use crate::moderation::{AutoModConfig, CustomCommandConfig, ModerationConfig};
 use crate::obs::ObsCommand;
 
 /// Category of synthetic event to emit for offline verification.
@@ -38,25 +38,17 @@ pub enum SyntheticEventKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", content = "args", rename_all = "snake_case")]
 pub enum CoreCommand {
-    /// Connect read-only TikTok Live ingestion to `room_handle` (e.g. `@creator`).
+    /// Connect read-only TikTok Live ingestion (`PythonBridge`) to `room_handle` (e.g. `@creator`).
     ConnectTikTok {
         /// Creator room handle (with or without leading `@`).
         room_handle: String,
     },
     /// Disconnect the active TikTok Live ingestion session.
     DisconnectTikTok,
-    /// Update the configured HTTP `SignatureProvider` endpoint URL at runtime.
-    UpdateSignerUrl {
-        /// New signer endpoint URL.
-        signer_url: String,
-    },
-    /// Update the configured TikTok connection mode (`DirectLocal`, `EulerStream`, `CustomSigner`)
-    /// and signer endpoint URL at runtime.
-    UpdateSignerSettings {
-        /// Active TikTok signature/connection provider mode.
-        mode: TikTokSignerMode,
-        /// Signer endpoint URL (used by `EulerStream` and `CustomSigner` modes).
-        signer_url: String,
+    /// Update the live moderator whitelist and Live Center command settings.
+    UpdateModerationConfig {
+        /// Replacement moderation configuration.
+        config: ModerationConfig,
     },
     /// Update persistent creator notes for a viewer in the CRM.
     UpdateViewerNotes {
@@ -145,8 +137,6 @@ pub enum CoreCommand {
         /// Human-readable reason logged to the audit trail.
         reason: String,
     },
-    /// Disable authenticated outbound actions and revert to Read-Only ingestion.
-    DisableAuthenticatedSession,
     /// Rotate the local Browser Bridge authentication token and disconnect any stale extension client.
     RegenerateBridgeToken,
     /// Connect or reconnect to OBS Studio WebSocket v5 at `host:port` (password loaded securely via `ttl-storage`).

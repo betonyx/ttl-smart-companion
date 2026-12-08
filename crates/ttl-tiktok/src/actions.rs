@@ -7,21 +7,18 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use reqwest::Client;
 use tokio::sync::{Mutex, mpsc, watch};
 use ttl_protocol::{
     CircuitBreakerState, CoreEvent, HealthSeverity, HealthSubsystem, OutboundAction,
     SystemHealthEvent,
 };
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::circuit_breaker::{BreakerPermit, CircuitBreaker, TripSignal};
 use crate::error::ActionError;
 use crate::rate_limiter::{ActionClass, OutboundRateLimiter};
-use crate::signer::DEFAULT_BROWSER_USER_AGENT;
 
 /// Default hard minimum interval between any two outbound TikTok write actions (`3500 ms`).
-/// Protects secondary moderator bot accounts from shadowbans and captcha loops.
+/// Protects accounts from shadowbans and captcha loops.
 pub const DEFAULT_OUTBOUND_WRITE_COOLDOWN: Duration = Duration::from_millis(3500);
 
 /// Absolute minimum safety floor for configurable outbound write cooldowns (`2000 ms`).
@@ -33,210 +30,15 @@ pub const TIKTOK_WRITE_RATE_LIMITED_CODE: &str = "TIKTOK_WRITE_RATE_LIMITED";
 /// Health alert code emitted when TikTok blocks an outbound write action (401/403/captcha/WAF).
 pub const TIKTOK_ACTION_BLOCKED_CODE: &str = "TIKTOK_ACTION_BLOCKED";
 
-/// Sensitive session cookies attached exclusively to an authenticated `HttpActionTransport`.
-/// Automatically zeroized on drop and redacted in `Debug` output.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct AuthSessionCookies {
-    /// TikTok `sessionid` cookie.
-    pub session_id: String,
-    /// TikTok `tt-target-idc` routing cookie.
-    pub tt_target_idc: String,
-}
-
-impl AuthSessionCookies {
-    /// Creates a new cookie container.
-    #[must_use]
-    pub fn new(session_id: impl Into<String>, tt_target_idc: impl Into<String>) -> Self {
-        Self {
-            session_id: session_id.into(),
-            tt_target_idc: tt_target_idc.into(),
-        }
-    }
-
-    fn cookie_header_value(&self) -> Zeroizing<String> {
-        let header = if self.tt_target_idc.is_empty() {
-            format!("sessionid={}", self.session_id)
-        } else {
-            format!(
-                "sessionid={}; tt-target-idc={}",
-                self.session_id, self.tt_target_idc
-            )
-        };
-        Zeroizing::new(header)
-    }
-}
-
-impl fmt::Debug for AuthSessionCookies {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthSessionCookies")
-            .field("session_id", &"[REDACTED]")
-            .field("tt_target_idc", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// Pluggable async transport executing outbound TikTok Webcast API calls.
+/// Pluggable async transport executing outbound TikTok Live actions (backed by `BrowserBridgeTransport`).
 #[async_trait]
 pub trait ActionTransport: Send + Sync {
-    /// Sends one authenticated outbound action to TikTok Live.
+    /// Sends one outbound action to TikTok Live Center.
     async fn execute(
         &self,
         room_id: Option<&str>,
         action: &OutboundAction,
     ) -> Result<(), ActionError>;
-}
-
-/// Production HTTP transport using `reqwest` (`rustls-tls`) with authenticated cookies.
-#[derive(Debug)]
-pub struct HttpActionTransport {
-    client: Client,
-    base_url: String,
-    cookies: AuthSessionCookies,
-}
-
-impl HttpActionTransport {
-    /// Default TikTok Webcast API base URL.
-    pub const DEFAULT_BASE_URL: &'static str = "https://webcast.tiktok.com/webcast";
-
-    /// Creates a new authenticated HTTP transport targeting TikTok Webcast endpoints.
-    #[must_use]
-    pub fn new(cookies: AuthSessionCookies) -> Self {
-        Self::with_base_url(Self::DEFAULT_BASE_URL, cookies)
-    }
-
-    /// Creates an HTTP transport targeting a custom base URL (useful for local proxies/tests).
-    #[must_use]
-    pub fn with_base_url(base_url: impl Into<String>, cookies: AuthSessionCookies) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(DEFAULT_BROWSER_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| Client::new());
-        Self {
-            client,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            cookies,
-        }
-    }
-}
-
-#[async_trait]
-impl ActionTransport for HttpActionTransport {
-    async fn execute(
-        &self,
-        room_id: Option<&str>,
-        action: &OutboundAction,
-    ) -> Result<(), ActionError> {
-        let room_id = room_id.map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| {
-            ActionError::Transport(
-                "no active TikTok room_id; connect to a live room before sending outbound actions"
-                    .to_owned(),
-            )
-        })?;
-        let (endpoint, body) = match action {
-            OutboundAction::SendChat { text, .. } => (
-                format!("{}/room/chat/", self.base_url),
-                serde_json::json!({ "room_id": room_id, "content": text }),
-            ),
-            OutboundAction::PinComment { message_id } => (
-                format!("{}/room/pin/", self.base_url),
-                serde_json::json!({ "room_id": room_id, "msg_id": message_id }),
-            ),
-            OutboundAction::MuteUser {
-                target_user_id,
-                duration_sec,
-            } => (
-                format!("{}/room/silence/", self.base_url),
-                serde_json::json!({
-                    "room_id": room_id,
-                    "user_id": target_user_id.as_str(),
-                    "duration": duration_sec,
-                }),
-            ),
-            OutboundAction::UnmuteUser { target_user_id } => (
-                format!("{}/room/unsilence/", self.base_url),
-                serde_json::json!({
-                    "room_id": room_id,
-                    "user_id": target_user_id.as_str(),
-                }),
-            ),
-            OutboundAction::BanUser { target_user_id } => (
-                format!("{}/room/kick/", self.base_url),
-                serde_json::json!({
-                    "room_id": room_id,
-                    "user_id": target_user_id.as_str(),
-                }),
-            ),
-        };
-
-        let cookie_header = self.cookies.cookie_header_value();
-        let response = self
-            .client
-            .post(&endpoint)
-            .header("Cookie", cookie_header.as_str())
-            .header(reqwest::header::REFERER, "https://www.tiktok.com/")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| {
-                if err.is_timeout() {
-                    ActionError::Timeout
-                } else {
-                    ActionError::Transport(err.without_url().to_string())
-                }
-            })?;
-
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
-        let lower = text.to_ascii_lowercase();
-
-        if status == 429 {
-            return Err(ActionError::RateLimited429);
-        }
-        if status == 401 || status == 403 {
-            return Err(ActionError::SessionInvalidated(status));
-        }
-        if (500..=599).contains(&status) {
-            return Err(ActionError::ServerError {
-                status,
-                detail: text.chars().take(120).collect(),
-            });
-        }
-        if lower.contains("captcha")
-            || lower.contains("verify_check")
-            || lower.contains("slardarwaf")
-            || lower.contains("waf_js")
-        {
-            return Err(ActionError::CaptchaChallenge);
-        }
-        if !(200..=299).contains(&status) {
-            return Err(ActionError::Transport(format!("HTTP {status}")));
-        }
-
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(status_code) = json.get("status_code").and_then(serde_json::Value::as_i64)
-            && status_code != 0
-        {
-            if status_code == 401 || status_code == 403 || status_code == 20003 {
-                return Err(ActionError::SessionInvalidated(401));
-            }
-            if status_code == 10000 || status_code == 10001 {
-                return Err(ActionError::CaptchaChallenge);
-            }
-            let prompts = json
-                .pointer("/data/prompts")
-                .or_else(|| json.pointer("/data/message"))
-                .or_else(|| json.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("TikTok rejected outbound action");
-            return Err(ActionError::Transport(format!(
-                "TikTok status_code={status_code}: {}",
-                prompts.chars().take(120).collect::<String>()
-            )));
-        }
-
-        Ok(())
-    }
 }
 
 /// Deterministic mock [`ActionTransport`] for offline tests of rate limiting,
@@ -611,6 +413,8 @@ mod tests {
 
         let mute = OutboundAction::MuteUser {
             target_user_id: ViewerId::new("42"),
+            target_username: Some("troll_42".to_owned()),
+            target_nickname: None,
             duration_sec: 300,
         };
 

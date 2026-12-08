@@ -1,4 +1,4 @@
-//! Loopback Browser Bridge lifecycle management for `ttl-core`.
+//! Loopback Live Center Browser Bridge lifecycle management for `ttl-core`.
 
 use std::sync::{Arc, RwLock};
 
@@ -6,8 +6,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use ttl_protocol::{
-    AuthBackend, AuthSessionMode, BrowserBridgeStatus, CoreEvent, EventSource, HealthSeverity,
-    HealthSubsystem, StorageMode, SystemHealthEvent,
+    AuthSessionMode, BrowserBridgeStatus, CoreEvent, EventSource, HealthSeverity, HealthSubsystem,
+    StorageMode, SystemHealthEvent,
 };
 use ttl_storage::{
     DataPaths, StorageHandle, generate_bridge_token, load_or_create_bridge_token,
@@ -15,6 +15,7 @@ use ttl_storage::{
 };
 use ttl_tiktok::{
     ActionDispatcher, BrowserBridgeHandle, BrowserBridgeServer, BrowserBridgeTransport,
+    DomChatPayload,
 };
 use zeroize::Zeroizing;
 
@@ -35,6 +36,7 @@ impl BridgeRuntime {
         port: u16,
         token: Zeroizing<String>,
         ingest_tx: mpsc::Sender<CoreEvent>,
+        dom_chat_tx: mpsc::Sender<DomChatPayload>,
         status: &Arc<RwLock<CoreStatusSnapshot>>,
         cancel: CancellationToken,
     ) -> Self {
@@ -42,6 +44,7 @@ impl BridgeRuntime {
             port,
             token.clone(),
             Some(ingest_tx.clone()),
+            Some(dom_chat_tx.clone()),
             cancel.clone(),
         )
         .await
@@ -53,9 +56,15 @@ impl BridgeRuntime {
                     error = %first_err,
                     "Configured Browser Bridge port unavailable; falling back to ephemeral loopback port"
                 );
-                BrowserBridgeServer::spawn(0, token, Some(ingest_tx.clone()), cancel)
-                    .await
-                    .ok()
+                BrowserBridgeServer::spawn(
+                    0,
+                    token,
+                    Some(ingest_tx.clone()),
+                    Some(dom_chat_tx),
+                    cancel,
+                )
+                .await
+                .ok()
             }
         };
 
@@ -84,7 +93,7 @@ impl BridgeRuntime {
     }
 
     /// Returns the preferred outbound [`ActionDispatcher`]: Browser Bridge when connected
-    /// and ready, otherwise the optional custom/authenticated dispatcher.
+    /// and ready, otherwise an optional test/override dispatcher.
     pub fn effective_dispatcher<'a>(
         &'a self,
         custom: &'a Option<Arc<ActionDispatcher>>,
@@ -101,7 +110,6 @@ impl BridgeRuntime {
         &self,
         bridge_status: BrowserBridgeStatus,
         custom_dispatcher: &Option<Arc<ActionDispatcher>>,
-        custom_auth_backend: AuthBackend,
         status: &Arc<RwLock<CoreStatusSnapshot>>,
     ) {
         if let Ok(mut guard) = status.write() {
@@ -113,9 +121,7 @@ impl BridgeRuntime {
                     guard.circuit_breaker_state = d.circuit_breaker_state();
                 }
             } else if custom_dispatcher.is_some() {
-                guard.auth_mode = AuthSessionMode::Authenticated {
-                    backend: custom_auth_backend,
-                };
+                guard.auth_mode = AuthSessionMode::BrowserBridge;
             } else {
                 guard.auth_mode = AuthSessionMode::ReadOnly;
             }
@@ -149,7 +155,7 @@ impl BridgeRuntime {
                 subsystem: HealthSubsystem::TikTokIngest,
                 severity: HealthSeverity::Info,
                 code: "BROWSER_BRIDGE_TOKEN_ROTATED".to_owned(),
-                message: "Browser Bridge token regenerated; update token in the extension popup."
+                message: "Browser Bridge token regenerated; relaunch Live Center to auto-pair."
                     .to_owned(),
             })),
         );

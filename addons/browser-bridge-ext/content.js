@@ -1,728 +1,780 @@
-// TTL Smart Companion — Browser Bridge Content Script (TikTok Live & Live Center)
+﻿// TTL Smart Companion — MV3 Browser Bridge v2.1.1 Content Script
+// 1. Auto-Pairing via #ttl_port=...&ttl_token=... URL hash
+// 2. TikTok Live (www.tiktok.com/@<handle>/live) & Live Center DOM Controller
+// 3. Failover DOM MutationObserver emitting dom_chat_event to background.js
+
 (() => {
-  const PROTOCOL_VERSION = "1.0";
-  const MIN_RETRY_MS = 2000;
-  const MAX_RETRY_MS = 10000;
+  const EXTENSION_VERSION = "2.1.1";
+  const HELLO_POLL_MS = 3000;
+  const DOM_DEDUP_LIMIT = 200;
 
-  let ws = null;
-  let retryMs = MIN_RETRY_MS;
-  let retryTimer = null;
-  let config = { port: 17846, token: "" };
-  let lastReady = false;
-  let lastPageUrl = "";
-  let observerTimer = null;
+  let lastReadyState = null;
+  let chatObserver = null;
+  const seenChatKeys = new Set();
+  const seenChatOrder = [];
 
-  function isLiveCenter() {
-    return window.location.hostname === "livecenter.tiktok.com";
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function isLiveCenterMonitor() {
-    return (
-      isLiveCenter() &&
-      window.location.pathname.startsWith("/live_monitor")
-    );
-  }
-
-  function isElementVisible(el) {
-    if (!el || !el.isConnected) {
-      return false;
-    }
-    const style = window.getComputedStyle(el);
-    if (
-      !style ||
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      style.opacity === "0"
-    ) {
-      return false;
-    }
-    return el.getClientRects().length > 0;
-  }
-
-  function isElementEnabled(el) {
-    if (!el) {
-      return false;
-    }
-    if (el.disabled || el.readOnly) {
-      return false;
-    }
-    if (el.getAttribute("aria-disabled") === "true") {
-      return false;
-    }
-    return true;
-  }
-
-  function isSearchOrFilterInput(el) {
-    const type = String(el.getAttribute("type") || "").toLowerCase();
-    if (type === "search") {
-      return true;
-    }
-    const hint = [
-      el.getAttribute("placeholder") || "",
-      el.getAttribute("aria-label") || "",
-      el.getAttribute("name") || "",
-      el.getAttribute("data-e2e") || ""
-    ].join(" ");
-    return /\b(search|filter|buscar|filtrar)\b/i.test(hint);
-  }
-
-  function isUsableComposer(el) {
-    if (!isElementVisible(el) || !isElementEnabled(el)) {
-      return false;
-    }
-    if (isSearchOrFilterInput(el)) {
-      return false;
-    }
-    const tag = el.tagName;
-    if (tag === "TEXTAREA") {
-      return true;
-    }
-    if (tag === "INPUT") {
-      const type = String(el.getAttribute("type") || "text").toLowerCase();
-      return type === "text" || type === "";
-    }
-    return Boolean(el.isContentEditable);
-  }
-
-  function findChatInput() {
-    const selectors = isLiveCenterMonitor()
-      ? [
-          '[data-e2e="live-chat-input"] [contenteditable="true"]',
-          '[data-e2e*="chat-input" i] [contenteditable="true"]',
-          '[data-e2e*="comment-input" i] [contenteditable="true"]',
-          '[data-e2e*="chat" i] textarea',
-          '[data-e2e*="comment" i] textarea',
-          '[class*="comment" i] textarea',
-          '[class*="chat" i] textarea',
-          '[class*="message" i] textarea',
-          '[class*="composer" i] textarea',
-          'textarea[placeholder*="comment" i]',
-          'textarea[placeholder*="chat" i]',
-          'textarea[placeholder*="message" i]',
-          'textarea[placeholder*="say" i]',
-          'textarea[placeholder*="comentar" i]',
-          'textarea[placeholder*="enviar" i]',
-          '[class*="comment" i] [contenteditable="true"]',
-          '[class*="chat" i] [contenteditable="true"]',
-          '[class*="composer" i] [contenteditable="true"]',
-          '[class*="input" i] [contenteditable="true"]',
-          '[class*="comment" i] input[type="text"]',
-          '[class*="chat" i] input[type="text"]',
-          '[class*="composer" i] input[type="text"]',
-          'div[contenteditable="true"][role="textbox"]',
-          "textarea",
-          'div[contenteditable="true"]'
-        ]
-      : [
-          '[data-e2e="live-chat-input"] [contenteditable="true"]',
-          '[class*="DivCommentInput"] [contenteditable="true"]',
-          '[class*="chat" i] [contenteditable="true"]',
-          'div[contenteditable="true"][role="textbox"]',
-          'div[contenteditable="true"]',
-          "textarea"
-        ];
-
-    for (const sel of selectors) {
-      const matches = document.querySelectorAll(sel);
-      for (const el of matches) {
-        if (isUsableComposer(el)) {
-          return el;
-        }
-      }
-    }
-    return null;
-  }
-
-  function findSendButton(inputEl) {
-    const selectors = [
-      '[data-e2e="comment-post"]',
-      '[data-e2e="live-chat-send-button"]',
-      '[data-e2e*="send" i]',
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="Post" i]',
-      'button[aria-label*="Enviar" i]',
-      '[class*="DivPostButton"]',
-      '[class*="send-btn" i]',
-      '[class*="sendBtn" i]',
-      '[class*="SendButton" i]',
-      '[class*="post-btn" i]'
-    ];
-    for (const sel of selectors) {
-      const matches = document.querySelectorAll(sel);
-      for (const btn of matches) {
-        if (isElementVisible(btn) && isElementEnabled(btn)) {
-          return btn;
-        }
-      }
-    }
-
-    let container = inputEl
-      ? inputEl.closest(
-          'form, [class*="composer" i], [class*="input" i], [class*="chat" i], [class*="comment" i], div'
-        )
-      : null;
-
-    for (let depth = 0; depth < 3 && container; depth += 1) {
-      const buttons = Array.from(
-        container.querySelectorAll('button, [role="button"]')
-      ).filter((btn) => btn !== inputEl && isElementVisible(btn) && isElementEnabled(btn));
-
-      const preferred = buttons.find((btn) => {
-        const hint = [
-          btn.getAttribute("type") || "",
-          btn.getAttribute("aria-label") || "",
-          btn.getAttribute("title") || "",
-          btn.className || "",
-          btn.textContent || ""
-        ].join(" ");
-        return /\b(submit|send|post|enviar|publicar)\b/i.test(hint);
-      });
-      if (preferred) {
-        return preferred;
-      }
-      if (buttons.length > 0) {
-        return buttons[buttons.length - 1];
-      }
-      container = container.parentElement;
-    }
-    return null;
-  }
-
-  function setComposerText(input, cleanText) {
-    input.focus();
-
-    if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
-      const proto =
-        input.tagName === "TEXTAREA"
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
-      const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
-      if (descriptor && typeof descriptor.set === "function") {
-        descriptor.set.call(input, cleanText);
-      } else {
-        input.value = cleanText;
-      }
-      try {
-        input.dispatchEvent(
-          new InputEvent("input", {
-            bubbles: true,
-            cancelable: true,
-            inputType: "insertText",
-            data: cleanText
-          })
-        );
-      } catch (_err) {
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      input.dispatchEvent(new Event("change", { bubbles: true }));
+  // --- 1. Zero-Config Auto-Pairing ---
+  async function extractAutoPairingFromHash() {
+    const rawHash = window.location.hash || "";
+    if (!rawHash.includes("ttl_token=") && !rawHash.includes("ttl_port=")) {
       return;
     }
 
-    // Clear any previous draft and insert text using browser-native editing events
-    // so React/Draft.js/Lexical state recognizes the change.
+    const params = new URLSearchParams(rawHash.replace(/^#/, ""));
+    const token = (params.get("ttl_token") || "").trim();
+    const portStr = (params.get("ttl_port") || "").trim();
+    const port = Number.parseInt(portStr, 10);
+
+    const updates = {};
+    if (token.length > 0) {
+      updates.bridgeToken = token;
+    }
+    if (Number.isFinite(port) && port > 0 && port <= 65535) {
+      updates.bridgePort = port;
+    }
+
+    // Strip sensitive pairing token from the URL bar immediately.
+    try {
+      const cleanUrl = `${window.location.pathname}${window.location.search}`;
+      window.history.replaceState(null, "", cleanUrl);
+    } catch (_err) {
+      // ignore if restricted
+    }
+
+    if (Object.keys(updates).length > 0) {
+      try {
+        await chrome.storage.local.set(updates);
+        chrome.runtime.sendMessage({ type: "ttl_config_updated" }, () => {
+          void chrome.runtime.lastError;
+        });
+      } catch (_err) {
+        // ignore storage errors
+      }
+    }
+  }
+
+  // --- 2. Live Center DOM Selectors & Helpers ---
+  function isVisible(el) {
+    if (!el || !(el instanceof HTMLElement)) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
+  }
+
+  function findChatInput() {
+    const selectors = [
+      '[data-e2e="comment-input"] [contenteditable="true"]',
+      '[data-e2e="comment-input"] [contenteditable="plaintext-only"]',
+      '[data-e2e="comment-input"] [role="textbox"]',
+      '[data-e2e="comment-input"]',
+      '[contenteditable="true"][data-placeholder*="Escribe algo" i]',
+      '[contenteditable="true"][data-placeholder*="Add comment" i]',
+      '[contenteditable="plaintext-only"][data-placeholder*="Escribe algo" i]',
+      '[contenteditable="plaintext-only"][data-placeholder*="Add comment" i]',
+      '[contenteditable="true"][aria-placeholder*="Escribe algo" i]',
+      '[contenteditable="true"][aria-placeholder*="Add comment" i]',
+      '[contenteditable="plaintext-only"][aria-placeholder*="Escribe algo" i]',
+      '[contenteditable="plaintext-only"][aria-placeholder*="Add comment" i]',
+      '[role="textbox"][aria-label*="Escribe algo" i]',
+      '[role="textbox"][aria-label*="Add comment" i]',
+      '[contenteditable="true"][role="textbox"]',
+      '[contenteditable="plaintext-only"][role="textbox"]',
+      '[contenteditable="true"][data-placeholder]',
+      '[contenteditable="plaintext-only"][data-placeholder]',
+      '[contenteditable="true"]',
+      '[contenteditable="plaintext-only"]',
+      '[role="textbox"]',
+      'textarea[placeholder*="Escribe algo" i]',
+      'textarea[placeholder*="Add comment" i]',
+      'input[placeholder*="Escribe algo" i]',
+      'input[placeholder*="Add comment" i]',
+      'textarea[placeholder]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (isVisible(node)) {
+          return node;
+        }
+      }
+    }
+
+    // Fallback: locate a visible placeholder label containing "Escribe algo" or "Add comment"
+    // and return the nearest editable element next to or wrapping it.
+    const editableSelector =
+      '[contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [data-e2e="comment-input"], textarea, input';
+    const placeholders = document.querySelectorAll("div, span, p, label");
+    for (const el of placeholders) {
+      if (!isVisible(el)) {
+        continue;
+      }
+      const txt = (el.textContent || "").trim().toLowerCase();
+      if (txt.length > 0 && txt.length <= 40 && (txt.includes("escribe algo") || txt.includes("add comment"))) {
+        const directEditable = el.closest(editableSelector);
+        if (isVisible(directEditable)) {
+          return directEditable;
+        }
+        let container = el.parentElement;
+        for (let depth = 0; depth < 4 && container; depth += 1) {
+          const nearby = container.querySelector(editableSelector);
+          if (isVisible(nearby)) {
+            return nearby;
+          }
+          container = container.parentElement;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findChatComposer() {
+    return findChatInput();
+  }
+
+  function findSendButton(composer) {
+    const explicitSelectors = [
+      '[data-e2e="comment-post"]',
+      'button[data-e2e*="send"]',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="Enviar" i]',
+    ];
+    for (const sel of explicitSelectors) {
+      const btn = document.querySelector(sel);
+      if (isVisible(btn) && !btn.disabled) {
+        return btn;
+      }
+    }
+
+    if (composer && composer.parentElement) {
+      let container = composer.parentElement;
+      for (let depth = 0; depth < 4 && container; depth += 1) {
+        const buttons = container.querySelectorAll("button, [role='button']");
+        for (const btn of buttons) {
+          if (!isVisible(btn) || btn.disabled) {
+            continue;
+          }
+          const label = (btn.textContent || btn.getAttribute("aria-label") || "").trim().toLowerCase();
+          if (label === "send" || label === "enviar" || label === "post" || label === "publicar") {
+            return btn;
+          }
+        }
+        container = container.parentElement;
+      }
+    }
+    return null;
+  }
+
+  function setReactCompatibleText(el, text) {
+    el.focus();
+
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      const proto = el.tagName === "TEXTAREA"
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+      if (descriptor && typeof descriptor.set === "function") {
+        descriptor.set.call(el, text);
+      } else {
+        el.value = text;
+      }
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+
+    // ContentEditable composer (Lexical / DraftJS / React)
     const selection = window.getSelection();
     if (selection) {
       const range = document.createRange();
-      range.selectNodeContents(input);
+      range.selectNodeContents(el);
       selection.removeAllRanges();
       selection.addRange(range);
     }
 
     let inserted = false;
     try {
-      inserted = document.execCommand("insertText", false, cleanText);
+      inserted = document.execCommand("insertText", false, text);
     } catch (_err) {
       inserted = false;
     }
 
     if (!inserted) {
-      input.textContent = cleanText;
-      input.dispatchEvent(
-        new InputEvent("input", {
+      el.textContent = text;
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
           bubbles: true,
           cancelable: true,
           inputType: "insertText",
-          data: cleanText
+          data: text,
+        })
+      );
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: text,
         })
       );
     }
   }
 
-  function delay(ms) {
-    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  async function executeSendChat(text) {
+    const cleanText = String(text || "").trim();
+    if (!cleanText) {
+      return { ok: false, error: "Empty chat text" };
+    }
+
+    const composer = findChatComposer();
+    if (!composer) {
+      return { ok: false, error: "Live Center chat composer not found (no active LIVE?)" };
+    }
+
+    setReactCompatibleText(composer, cleanText);
+    await sleep(120);
+
+    const sendBtn = findSendButton(composer);
+    if (sendBtn) {
+      sendBtn.click();
+    } else {
+      composer.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      composer.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+        })
+      );
+    }
+
+    return { ok: true };
   }
 
-  function normalizeUsername(raw) {
+  // --- 3. Moderation DOM Actions (Mute / Ban / Unmute / Unban / Pin) ---
+  function normalizeHandle(raw) {
     return String(raw || "")
       .trim()
       .replace(/^@+/, "")
       .toLowerCase();
   }
 
-  function findChatMessageRowForUser(targetUsername) {
-    const rowSelectors = [
-      '[data-e2e="chat-message"]',
-      '[data-e2e*="comment-item" i]',
-      '[data-e2e*="chat-item" i]',
-      '[class*="ChatMessage" i]',
-      '[class*="CommentItem" i]',
-      '[class*="chat-item" i]',
-      '[class*="comment-item" i]',
-      '[class*="message-item" i]',
-      '[role="listitem"]'
-    ];
+  function clickElementByText(patterns, root = document) {
+    const candidates = root.querySelectorAll(
+      'button, [role="menuitem"], [role="option"], [role="button"], li, label, span, div'
+    );
+    let bestMatch = null;
+    let bestLen = Number.POSITIVE_INFINITY;
 
-    const authorSelectors = [
-      '[data-e2e="message-owner-name"]',
-      '[data-e2e*="user-name" i]',
-      '[data-e2e*="username" i]',
-      '[data-e2e*="nickname" i]',
-      '[class*="user-name" i]',
-      '[class*="username" i]',
-      '[class*="nickname" i]',
-      '[class*="author" i]',
-      "a",
-      "span"
-    ];
-
-    const rows = [];
-    const seen = new Set();
-    for (const sel of rowSelectors) {
-      for (const row of document.querySelectorAll(sel)) {
-        if (!seen.has(row) && isElementVisible(row)) {
-          seen.add(row);
-          rows.push(row);
+    for (const el of candidates) {
+      if (!isVisible(el)) {
+        continue;
+      }
+      const txt = (el.textContent || "").trim().toLowerCase();
+      if (!txt || txt.length > 80) {
+        continue;
+      }
+      for (const pat of patterns) {
+        if (pat.test(txt) && txt.length < bestLen) {
+          bestMatch = el;
+          bestLen = txt.length;
         }
       }
     }
 
-    // Walk newest-first so we act on the most recent message from the viewer.
+    if (bestMatch) {
+      bestMatch.click();
+      return true;
+    }
+    return false;
+  }
+
+  function findChatMessageNodes() {
+    const selectors = [
+      '[data-e2e="chat-message"]',
+      '[data-e2e="comment-item"]',
+      '[class*="ChatMessage"]',
+      '[class*="CommentItem"]',
+      '[class*="chat-message"]',
+    ];
+    for (const sel of selectors) {
+      const list = Array.from(document.querySelectorAll(sel));
+      if (list.length > 0) {
+        return list;
+      }
+    }
+    return [];
+  }
+
+  function normalizeNickname(raw) {
+    return String(raw || "").trim().toLowerCase();
+  }
+
+  function rowMatchesTarget(row, wantedHandle, wantedNickname) {
+    const ownerEl =
+      row.querySelector('[data-e2e="message-owner-name"]') ||
+      row.querySelector('[class*="UserName"], [class*="nickname"], [class*="author"]');
+
+    if (ownerEl) {
+      const ownerText = (ownerEl.textContent || "").trim().toLowerCase();
+      const ownerHandle = normalizeHandle(ownerText);
+      if (wantedHandle && (ownerHandle === wantedHandle || ownerText.includes(wantedHandle))) {
+        return true;
+      }
+      if (wantedNickname && (ownerText === wantedNickname || ownerText.includes(wantedNickname))) {
+        return true;
+      }
+    }
+
+    if (wantedHandle) {
+      const link = row.querySelector('a[href*="/@"]');
+      if (link) {
+        const href = (link.getAttribute("href") || "").toLowerCase();
+        if (href.includes(`/@${wantedHandle}`)) {
+          return true;
+        }
+      }
+    }
+
+    // Fallback when [data-e2e="message-owner-name"] is absent in a layout variant.
+    if (!ownerEl) {
+      const rowText = (row.textContent || "").toLowerCase();
+      if (wantedHandle && rowText.includes(wantedHandle)) {
+        return true;
+      }
+      if (wantedNickname && rowText.includes(wantedNickname)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function findLatestRowForUser(targetHandle, targetNickname) {
+    const wantedHandle = normalizeHandle(targetHandle);
+    const wantedNickname = normalizeNickname(targetNickname);
+    if (!wantedHandle && !wantedNickname) {
+      return null;
+    }
+
+    const rows = findChatMessageNodes();
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const row = rows[i];
-      for (const aSel of authorSelectors) {
-        const candidates = row.querySelectorAll(aSel);
-        for (const el of candidates) {
-          if (!isElementVisible(el)) {
-            continue;
-          }
-          const text = normalizeUsername(el.textContent);
-          if (text === targetUsername) {
-            return { row, trigger: el };
-          }
-        }
+      if (!isVisible(row)) {
+        continue;
+      }
+      if (rowMatchesTarget(row, wantedHandle, wantedNickname)) {
+        return row;
       }
     }
     return null;
   }
 
-  function findModActionControl(root, action) {
-    const isMute = action === "mute";
-    const pattern = isMute
-      ? /\b(mute|silenciar|timeout)\b/i
-      : /\b(ban|block|bloquear|kick|remove)\b/i;
+  function durationPatternsForTikTok(durationSeconds) {
+    const secs = Number(durationSeconds);
+    if (!Number.isFinite(secs) || secs <= 0 || secs > 300) {
+      return [
+        /todo el live/i,
+        /entire live/i,
+        /full live/i,
+        /durante todo/i,
+        /session/i,
+      ];
+    }
+    if (secs <= 30) {
+      return [/30\s*(s|sec|seg|second|segundo)/i];
+    }
+    if (secs <= 60) {
+      return [/\b1\s*(m|min|minute|minuto)/i, /60\s*(s|sec|seg)/i];
+    }
+    return [/\b5\s*(m|min|minute|minuto)/i, /300\s*(s|sec|seg)/i];
+  }
 
-    const selectors = isMute
-      ? [
-          '[data-e2e*="mute" i]',
-          'button[aria-label*="mute" i]',
-          'button[title*="mute" i]',
-          '[role="menuitem"]',
-          '[role="button"]',
-          "button"
-        ]
-      : [
-          '[data-e2e*="ban" i]',
-          '[data-e2e*="block" i]',
-          'button[aria-label*="ban" i]',
-          'button[aria-label*="block" i]',
-          'button[title*="ban" i]',
-          'button[title*="block" i]',
-          '[role="menuitem"]',
-          '[role="button"]',
-          "button"
-        ];
+  async function openUserModerationMenu(targetUser, targetNickname) {
+    const row = findLatestRowForUser(targetUser, targetNickname);
+    if (!row) {
+      const label = normalizeHandle(targetUser) || normalizeNickname(targetNickname) || "unknown";
+      return { ok: false, error: `User @${label} not found in TikTok Live chat feed` };
+    }
 
-    const scope = root || document;
-    for (const sel of selectors) {
-      for (const el of scope.querySelectorAll(sel)) {
-        if (!isElementVisible(el) || !isElementEnabled(el)) {
+    const ownerEl =
+      row.querySelector('[data-e2e="message-owner-name"]') ||
+      row.querySelector('a, button, [role="button"], span') ||
+      row;
+
+    // Trigger hover events on both row and owner element to reveal moderation controls.
+    row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    ownerEl.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    ownerEl.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    await sleep(180);
+
+    // If TikTok reveals an inline '...' / More button on hover, click it; otherwise click the owner name.
+    const inlineMoreBtn = row.querySelector(
+      'button[aria-label*="More" i], button[aria-label*="Más" i], [data-e2e*="more"], [role="button"][aria-label*="More" i]'
+    );
+    if (isVisible(inlineMoreBtn)) {
+      inlineMoreBtn.click();
+      await sleep(280);
+    } else {
+      ownerEl.click();
+      await sleep(300);
+      const afterClickMoreBtn = row.querySelector(
+        'button[aria-label*="More" i], button[aria-label*="Más" i], [data-e2e*="more"]'
+      );
+      if (isVisible(afterClickMoreBtn)) {
+        afterClickMoreBtn.click();
+        await sleep(250);
+      }
+    }
+
+    return { ok: true, row };
+  }
+
+  async function executeMute(targetUser, targetNickname, durationSeconds) {
+    const opened = await openUserModerationMenu(targetUser, targetNickname);
+    if (!opened.ok) {
+      return opened;
+    }
+
+    const clickedMute = clickElementByText([/^mute$/i, /^silenciar$/i, /\bmute\b/i, /\bsilenciar\b/i]);
+    if (!clickedMute) {
+      return {
+        ok: false,
+        error: `Mute/Silenciar option not found in menu for @${normalizeHandle(targetUser)}`,
+      };
+    }
+    await sleep(300);
+
+    const durPatterns = durationPatternsForTikTok(durationSeconds);
+    clickElementByText(durPatterns);
+    await sleep(200);
+
+    // Confirm button if TikTok presents a confirmation dialog
+    clickElementByText([/^confirm$/i, /^confirmar$/i, /^mute$/i, /^silenciar$/i, /^ok$/i]);
+    await sleep(200);
+
+    return { ok: true };
+  }
+
+  async function executeBan(targetUser, targetNickname) {
+    const opened = await openUserModerationMenu(targetUser, targetNickname);
+    if (!opened.ok) {
+      return opened;
+    }
+
+    const clickedBlock = clickElementByText([
+      /^block$/i,
+      /^bloquear$/i,
+      /^ban$/i,
+      /\bblock\b/i,
+      /\bbloquear\b/i,
+    ]);
+    if (!clickedBlock) {
+      return {
+        ok: false,
+        error: `Block/Bloquear option not found in menu for @${normalizeHandle(targetUser)}`,
+      };
+    }
+    await sleep(300);
+
+    clickElementByText([/^confirm$/i, /^confirmar$/i, /^block$/i, /^bloquear$/i, /^ok$/i]);
+    await sleep(200);
+
+    return { ok: true };
+  }
+
+  async function executeLiftSanction(action, targetUser, targetNickname) {
+    const wanted = normalizeHandle(targetUser);
+    const wantedNick = normalizeNickname(targetNickname);
+    if (!wanted && !wantedNick) {
+      return { ok: false, error: "Missing target_user" };
+    }
+
+    // Attempt 1: Directly via user row popover if still visible in feed
+    const opened = await openUserModerationMenu(wanted, targetNickname);
+    if (opened.ok) {
+      const patterns = action === "unmute"
+        ? [/unmute/i, /desilenciar/i, /quitar silencio/i]
+        : [/unblock/i, /unban/i, /desbloquear/i];
+      if (clickElementByText(patterns)) {
+        await sleep(200);
+        clickElementByText([/^confirm$/i, /^confirmar$/i, /^ok$/i]);
+        return { ok: true };
+      }
+    }
+
+    // Attempt 2: Open muted/blocked settings list
+    const listPatterns = action === "unmute"
+      ? [/muted/i, /silenciad/i]
+      : [/blocked/i, /bloquead/i];
+    if (clickElementByText(listPatterns)) {
+      await sleep(400);
+      const allItems = document.querySelectorAll("li, tr, [role='listitem'], div");
+      for (const item of allItems) {
+        if (!isVisible(item)) {
           continue;
         }
-        const hint = [
-          el.getAttribute("data-e2e") || "",
-          el.getAttribute("aria-label") || "",
-          el.getAttribute("title") || "",
-          el.textContent || ""
-        ].join(" ");
-        if (pattern.test(hint)) {
-          return el;
-        }
-      }
-    }
-    return null;
-  }
-
-  function findVisiblePopoverOrDialog() {
-    const containers = document.querySelectorAll(
-      '[role="dialog"], [role="menu"], [class*="modal" i], [class*="popover" i], [class*="dropdown" i], [class*="drawer" i]'
-    );
-    const visible = Array.from(containers).filter(isElementVisible);
-    return visible.length > 0 ? visible[visible.length - 1] : null;
-  }
-
-  async function executeModAction(id, msg) {
-    const action = String(msg.action || "").toLowerCase();
-    const targetUsername = normalizeUsername(msg.username);
-
-    if (action !== "mute" && action !== "ban") {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: `UNSUPPORTED_MOD_ACTION: ${action}`
-      });
-      return;
-    }
-    if (!targetUsername) {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: "EMPTY_MOD_USERNAME"
-      });
-      return;
-    }
-    if (!isLiveCenterMonitor() && !findChatInput()) {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: "DOM_MOD_UNSUPPORTED"
-      });
-      return;
-    }
-
-    try {
-      const match = findChatMessageRowForUser(targetUsername);
-      if (!match) {
-        sendJson({
-          type: "action_result",
-          id,
-          ok: false,
-          error: `MOD_TARGET_USER_NOT_FOUND: ${targetUsername}`
-        });
-        return;
-      }
-
-      // Live Center Monitor may render inline quick-mod actions inside the row.
-      let actionBtn = findModActionControl(match.row, action);
-
-      if (!actionBtn) {
-        const moreBtn = match.row.querySelector(
-          'button[aria-label*="more" i], button[aria-label*="action" i], [data-e2e*="more" i], [class*="more" i]'
-        );
-        const trigger =
-          moreBtn && isElementVisible(moreBtn) ? moreBtn : match.trigger;
-        trigger.click();
-        await delay(250);
-
-        const overlay = findVisiblePopoverOrDialog();
-        actionBtn =
-          findModActionControl(overlay, action) ||
-          findModActionControl(document, action);
-      }
-
-      if (!actionBtn) {
-        sendJson({
-          type: "action_result",
-          id,
-          ok: false,
-          error: `MOD_ACTION_BUTTON_NOT_FOUND: ${action}`
-        });
-        return;
-      }
-
-      actionBtn.click();
-      await delay(200);
-
-      // If a confirmation modal/popover opened, confirm the moderation action.
-      const dialog = findVisiblePopoverOrDialog();
-      if (dialog) {
-        if (action === "mute" && msg.duration_secs) {
-          const mins = Math.max(1, Math.round(Number(msg.duration_secs) / 60));
-          const durationOption = Array.from(
-            dialog.querySelectorAll('button, [role="radio"], [role="option"], label, li')
-          ).find((el) => {
-            if (!isElementVisible(el)) {
-              return false;
-            }
-            const t = String(el.textContent || "");
-            return new RegExp(`\\b${mins}\\s*(m|min|mins|minute|minutes|minuto|minutos)\\b`, "i").test(t);
-          });
-          if (durationOption) {
-            durationOption.click();
-            await delay(100);
+        const txt = (item.textContent || "").toLowerCase();
+        const matchesUser =
+          (wanted && txt.includes(wanted)) || (wantedNick && txt.includes(wantedNick));
+        if (matchesUser && txt.length < 200) {
+          const liftPatterns = action === "unmute"
+            ? [/unmute/i, /desilenciar/i, /remove/i, /quitar/i]
+            : [/unblock/i, /unban/i, /desbloquear/i, /remove/i, /quitar/i];
+          if (clickElementByText(liftPatterns, item)) {
+            await sleep(200);
+            return { ok: true };
           }
         }
-
-        const confirmBtn = Array.from(
-          dialog.querySelectorAll('button, [role="button"]')
-        ).find((btn) => {
-          if (!isElementVisible(btn) || !isElementEnabled(btn)) {
-            return false;
-          }
-          const text = String(btn.textContent || "").trim();
-          return /^(confirm|ok|yes|mute|ban|block|confirmar|silenciar|bloquear)$/i.test(
-            text
-          );
-        });
-        if (confirmBtn) {
-          confirmBtn.click();
-        }
-      }
-
-      sendJson({ type: "action_result", id, ok: true, error: null });
-    } catch (err) {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: `DOM_MOD_FAILED: ${String(err && err.message ? err.message : err)}`
-      });
-    }
-  }
-
-  function reportStatus(connected, ready, error = "") {
-    try {
-      chrome.runtime.sendMessage({
-        type: "ttl_bridge_status",
-        connected,
-        ready,
-        pageUrl: window.location.href,
-        error
-      });
-    } catch (_err) {
-      // Service worker may be asleep.
-    }
-  }
-
-  function sendJson(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
-    }
-  }
-
-  function sendHello() {
-    const ready = Boolean(findChatInput());
-    lastReady = ready;
-    lastPageUrl = window.location.href;
-    sendJson({
-      type: "hello",
-      version: PROTOCOL_VERSION,
-      page_url: lastPageUrl,
-      ready
-    });
-    reportStatus(true, ready);
-  }
-
-  function refreshReadiness() {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      const ready = Boolean(findChatInput());
-      const currentUrl = window.location.href;
-      if (ready !== lastReady || currentUrl !== lastPageUrl) {
-        sendHello();
       }
     }
+
+    return {
+      ok: false,
+      error: `Could not locate ${action} control for @${wanted || wantedNick}`,
+    };
   }
 
-  function executeSendChat(id, text) {
+  async function executePin(text) {
     const cleanText = String(text || "").trim();
     if (!cleanText) {
-      sendJson({ type: "action_result", id, ok: false, error: "EMPTY_CHAT_TEXT" });
-      return;
+      return { ok: false, error: "Pin text is empty" };
     }
 
-    const input = findChatInput();
-    if (!input) {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: "CHAT_INPUT_NOT_FOUND_OR_NOT_LOGGED_IN"
-      });
-      return;
+    const sendRes = await executeSendChat(cleanText);
+    if (!sendRes.ok) {
+      return sendRes;
     }
+    await sleep(600);
 
-    if (!isElementEnabled(input)) {
-      sendJson({ type: "action_result", id, ok: false, error: "CHAT_INPUT_DISABLED" });
-      return;
-    }
-
-    try {
-      setComposerText(input, cleanText);
-
-      const sendBtn = findSendButton(input);
-      if (sendBtn) {
-        sendBtn.click();
-      } else {
-        for (const eventType of ["keydown", "keypress", "keyup"]) {
-          input.dispatchEvent(
-            new KeyboardEvent(eventType, {
-              key: "Enter",
-              code: "Enter",
-              keyCode: 13,
-              which: 13,
-              bubbles: true,
-              cancelable: true
-            })
-          );
+    const rows = findChatMessageNodes();
+    const lowerTarget = cleanText.toLowerCase();
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (!isVisible(row)) {
+        continue;
+      }
+      if ((row.textContent || "").toLowerCase().includes(lowerTarget)) {
+        row.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+        row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+        row.click();
+        await sleep(250);
+        if (clickElementByText([/^pin$/i, /^fijar$/i, /pin comment/i, /fijar comentario/i])) {
+          await sleep(200);
+          return { ok: true };
         }
       }
-
-      sendJson({ type: "action_result", id, ok: true, error: null });
-    } catch (err) {
-      sendJson({
-        type: "action_result",
-        id,
-        ok: false,
-        error: `DOM_SEND_FAILED: ${String(err && err.message ? err.message : err)}`
-      });
     }
+
+    return { ok: false, error: "Posted comment, but Pin/Fijar button was not found" };
   }
 
-  function handleServerMessage(raw) {
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch (_err) {
-      return;
-    }
-    if (!msg || typeof msg !== "object") {
-      return;
-    }
-
-    switch (msg.type) {
-      case "ping":
-        sendJson({ type: "pong", id: String(msg.id || "") });
-        break;
-      case "send_chat":
-        executeSendChat(String(msg.id || ""), msg.text);
-        break;
-      case "mod_action":
-        void executeModAction(String(msg.id || ""), msg);
-        break;
+  async function handleModAction(cmd) {
+    const action = String(cmd.action || "").toLowerCase();
+    switch (action) {
+      case "mute":
+        return executeMute(cmd.target_user, cmd.target_nickname, cmd.duration_seconds);
+      case "ban":
+        return executeBan(cmd.target_user, cmd.target_nickname);
+      case "unmute":
+      case "unban":
+        return executeLiftSanction(action, cmd.target_user, cmd.target_nickname);
+      case "pin":
+        return executePin(cmd.text);
       default:
-        break;
+        return { ok: false, error: `Unsupported mod_action: ${action}` };
     }
   }
 
-  function scheduleReconnect() {
-    if (retryTimer !== null) {
-      return;
+  // --- 4. Failover DOM Chat Observer ---
+  function extractChatEventFromNode(node) {
+    if (!(node instanceof HTMLElement)) {
+      return null;
     }
-    const delayMs = retryMs;
-    retryMs = Math.min(Math.round(retryMs * 1.6), MAX_RETRY_MS);
-    retryTimer = window.setTimeout(() => {
-      retryTimer = null;
-      connect();
-    }, delayMs);
-  }
+    const nameEl =
+      node.querySelector('[data-e2e="message-owner-name"]') ||
+      node.querySelector('[class*="UserName"], [class*="nickname"], [class*="author"]');
+    const textEl =
+      node.querySelector('[data-e2e="chat-message-content"]') ||
+      node.querySelector('[class*="CommentText"], [class*="message-content"], [class*="content"]');
 
-  function disconnect() {
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    if (ws) {
-      const old = ws;
-      ws = null;
-      try {
-        old.close();
-      } catch (_err) {
-        // Ignore close errors.
+    let user = nameEl ? (nameEl.textContent || "").trim() : "";
+    let text = textEl ? (textEl.textContent || "").trim() : "";
+
+    if (!user || !text) {
+      const raw = (node.textContent || "").trim();
+      const colonIdx = raw.indexOf(":");
+      if (colonIdx > 0 && colonIdx < 48) {
+        user = user || raw.slice(0, colonIdx).trim();
+        text = text || raw.slice(colonIdx + 1).trim();
       }
     }
-  }
 
-  function connect() {
-    disconnect();
-    const token = String(config.token || "").trim();
-    const port = Number(config.port) || 17846;
-    if (!token) {
-      reportStatus(false, false, "Missing bridge token");
-      return;
+    const cleanUser = normalizeHandle(user);
+    const cleanText = text.trim();
+    if (!cleanUser || !cleanText) {
+      return null;
     }
 
-    const url = `ws://127.0.0.1:${port}/bridge?token=${encodeURIComponent(token)}`;
-    try {
-      ws = new WebSocket(url);
-    } catch (err) {
-      reportStatus(false, false, String(err));
-      scheduleReconnect();
+    const modBadge = node.querySelector(
+      '[data-e2e*="moderator"], [aria-label*="Moderator" i], [aria-label*="Moderador" i], [class*="ModBadge"]'
+    );
+
+    return {
+      user: cleanUser,
+      nickname: user.replace(/^@+/, "").trim() || cleanUser,
+      text: cleanText,
+      timestamp: Date.now(),
+      is_mod: Boolean(modBadge),
+    };
+  }
+
+  function rememberChatKey(key) {
+    if (seenChatKeys.has(key)) {
+      return false;
+    }
+    seenChatKeys.add(key);
+    seenChatOrder.push(key);
+    if (seenChatOrder.length > DOM_DEDUP_LIMIT) {
+      const oldest = seenChatOrder.shift();
+      if (oldest) {
+        seenChatKeys.delete(oldest);
+      }
+    }
+    return true;
+  }
+
+  function processObservedNode(node) {
+    if (!(node instanceof HTMLElement)) {
       return;
     }
+    const candidates = node.matches(
+      '[data-e2e="chat-message"], [data-e2e="comment-item"], [class*="ChatMessage"], [class*="CommentItem"]'
+    )
+      ? [node]
+      : Array.from(
+          node.querySelectorAll(
+            '[data-e2e="chat-message"], [data-e2e="comment-item"], [class*="ChatMessage"], [class*="CommentItem"]'
+          )
+        );
 
-    ws.addEventListener("open", () => {
-      retryMs = MIN_RETRY_MS;
-      sendHello();
-    });
+    for (const row of candidates) {
+      const ev = extractChatEventFromNode(row);
+      if (!ev) {
+        continue;
+      }
+      const bucket = Math.floor(ev.timestamp / 3000);
+      const dedupKey = `${ev.user}|${ev.text}|${bucket}`;
+      if (!rememberChatKey(dedupKey)) {
+        continue;
+      }
+      chrome.runtime.sendMessage(
+        {
+          type: "dom_chat_event",
+          user: ev.user,
+          nickname: ev.nickname,
+          text: ev.text,
+          timestamp: ev.timestamp,
+          is_mod: ev.is_mod,
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    }
+  }
 
-    ws.addEventListener("message", (event) => {
-      if (typeof event.data === "string") {
-        handleServerMessage(event.data);
+  function ensureChatObserver() {
+    if (chatObserver || !document.body) {
+      return;
+    }
+    chatObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const added of m.addedNodes) {
+          processObservedNode(added);
+        }
       }
     });
-
-    ws.addEventListener("close", () => {
-      ws = null;
-      reportStatus(false, false, "Disconnected");
-      scheduleReconnect();
-    });
-
-    ws.addEventListener("error", () => {
-      reportStatus(false, false, "WebSocket error");
+    chatObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
     });
   }
 
-  // Observe SPA hydration (including Live Center /live_monitor mounts) for immediate readiness.
-  if (document.body) {
-    const observer = new MutationObserver(() => {
-      if (observerTimer !== null) {
-        return;
+  // --- 5. Readiness Heartbeat & Message Listener ---
+  function reportReadiness(force = false) {
+    const ready = Boolean(findChatComposer());
+    if (!force && ready === lastReadyState) {
+      return;
+    }
+    lastReadyState = ready;
+    chrome.runtime.sendMessage(
+      {
+        type: "ttl_hello",
+        version: EXTENSION_VERSION,
+        page_url: window.location.href,
+        ready,
+      },
+      () => {
+        void chrome.runtime.lastError;
       }
-      observerTimer = window.setTimeout(() => {
-        observerTimer = null;
-        refreshReadiness();
-      }, 400);
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
+    );
   }
 
-  // Periodic fallback check for SPA navigation or late hydration.
-  window.setInterval(refreshReadiness, 2500);
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || message.source !== "ttl_background" || !message.command) {
+      return false;
+    }
 
-  chrome.storage.local.get({ port: 17846, token: "" }, (stored) => {
-    config.port = Number(stored.port) || 17846;
-    config.token = String(stored.token || "");
-    connect();
+    const cmd = message.command;
+    if (cmd.type === "send_chat") {
+      executeSendChat(cmd.text)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err) }));
+      return true;
+    }
+
+    if (cmd.type === "probe_ready") {
+      const ready = Boolean(findChatComposer());
+      reportReadiness(true);
+      sendResponse({ ok: ready, ready, page_url: window.location.href });
+      return false;
+    }
+
+    if (cmd.type === "mod_action") {
+      handleModAction(cmd)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: String(err) }));
+      return true;
+    }
+
+    return false;
   });
 
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local") {
-      return;
-    }
-    let reconnectNeeded = false;
-    if (changes.port) {
-      config.port = Number(changes.port.newValue) || 17846;
-      reconnectNeeded = true;
-    }
-    if (changes.token) {
-      config.token = String(changes.token.newValue || "");
-      reconnectNeeded = true;
-    }
-    if (reconnectNeeded) {
-      retryMs = MIN_RETRY_MS;
-      connect();
-    }
+  // Boot sequence
+  extractAutoPairingFromHash().then(() => {
+    ensureChatObserver();
+    reportReadiness(true);
+    setInterval(() => reportReadiness(false), HELLO_POLL_MS);
   });
 })();

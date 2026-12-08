@@ -10,12 +10,11 @@ use egui_dock::{DockArea, DockState, Style, TabViewer};
 use tokio::runtime::Handle as TokioHandle;
 use ttl_core::{CoreHandle, list_session_files};
 use ttl_protocol::{
-    AuthBackend, AutoModConfig, CoreCommand, CustomCommandConfig, ModerationActionKind, PanelId,
-    StorageMode, TikTokSignerMode, ViewerId, ViewerQuery, ViewerSortBy,
+    AutoModConfig, CoreCommand, CustomCommandConfig, ModerationActionKind, ModerationConfig,
+    PanelId, StorageMode, ViewerId, ViewerQuery, ViewerSortBy,
 };
 use ttl_storage::{AppConfig, write_toml_atomic};
 use uuid::Uuid;
-use zeroize::Zeroize;
 
 use crate::bridge::{
     UiSharedState, spawn_crm_query, spawn_mod_audit_refresh, spawn_viewer_profile_load,
@@ -52,6 +51,7 @@ pub(crate) enum UiAction {
     UndoModerationAction(Uuid),
     ResetCircuitBreaker,
     ApplyAutoModConfig(Box<AutoModConfig>),
+    ApplyModerationConfig(ModerationConfig),
     ApplyCustomCommands(Vec<CustomCommandConfig>),
     SetLocalModWhitelist { user_id: ViewerId, whitelisted: bool },
     ManualModAction {
@@ -74,9 +74,6 @@ pub struct TtlApp {
     pub(crate) dock_state: DockState<PanelId>,
     pub(crate) feed_filter: FeedFilter,
     pub(crate) room_handle_input: String,
-    pub(crate) signer_mode_draft: TikTokSignerMode,
-    pub(crate) signer_url_input: String,
-    pub(crate) signer_api_key_draft: String,
     pub(crate) replay_speed: f32,
     pub(crate) session_files: Vec<PathBuf>,
     pub(crate) selected_session_idx: Option<usize>,
@@ -90,19 +87,15 @@ pub struct TtlApp {
     pub(crate) crm_notes_draft: String,
     pub(crate) crm_new_tag_draft: String,
     pub(crate) last_crm_auto_refresh: Instant,
-    // M3 Settings & Auth UI state (sensitive drafts zeroized after save/close)
+    // Settings UI state
     pub(crate) show_settings_window: bool,
-    pub(crate) auth_backend_draft: AuthBackend,
-    pub(crate) auth_session_id_draft: String,
-    pub(crate) auth_target_idc_draft: String,
-    pub(crate) auth_vault_passphrase_draft: String,
     // M3 Chat reply & Mod Audit editor drafts
     pub(crate) chat_reply_draft: String,
     pub(crate) mod_word_draft: String,
     pub(crate) mod_regex_draft: String,
     pub(crate) mod_cmd_trigger_draft: String,
     pub(crate) mod_cmd_response_draft: String,
-    pub(crate) mod_whitelist_id_draft: String,
+    pub(crate) mod_whitelist_handle_draft: String,
     // M4 OBS, Audio/TTS, Rule Engine & Profile UI state
     pub(crate) m4: M4UiState,
     pub(crate) last_synced_profile_id: String,
@@ -145,14 +138,14 @@ impl TtlApp {
         );
         spawn_mod_audit_refresh(&rt, &core, Arc::clone(&shared), cc.egui_ctx.clone());
 
+        // Auto-sync the MV3 Browser Bridge extension into ./data/addons/browser-bridge-ext.
+        crate::ui::settings::sync_browser_bridge_extension(core.paths());
+
         let room_handle_input = if config.last_room_handle.trim().is_empty() {
             "@creator".to_owned()
         } else {
             config.last_room_handle.clone()
         };
-        let signer_mode_draft = config.signer_mode;
-        let signer_url_input = config.signer_url.clone();
-        let auth_backend_draft = config.auth_backend;
         let m4 = M4UiState::from_config(&config);
         let m5 = M5UiState::from_config(config.vr_hud_mode);
         let last_synced_profile_id = core.profile_snapshot().active_profile_id;
@@ -167,9 +160,6 @@ impl TtlApp {
             dock_state,
             feed_filter: FeedFilter::All,
             room_handle_input,
-            signer_mode_draft,
-            signer_url_input,
-            signer_api_key_draft: String::new(),
             replay_speed: 1.0,
             session_files,
             selected_session_idx,
@@ -185,16 +175,12 @@ impl TtlApp {
                 .checked_sub(Duration::from_secs(10))
                 .unwrap_or_else(Instant::now),
             show_settings_window: false,
-            auth_backend_draft,
-            auth_session_id_draft: String::new(),
-            auth_target_idc_draft: String::new(),
-            auth_vault_passphrase_draft: String::new(),
             chat_reply_draft: String::new(),
             mod_word_draft: String::new(),
             mod_regex_draft: String::new(),
             mod_cmd_trigger_draft: String::new(),
             mod_cmd_response_draft: String::new(),
-            mod_whitelist_id_draft: String::new(),
+            mod_whitelist_handle_draft: String::new(),
             m4,
             last_synced_profile_id,
             m5,
@@ -206,16 +192,6 @@ impl TtlApp {
         if self.core.diagnostics().mode == StorageMode::ReadWrite {
             let _ = write_toml_atomic(&self.core.paths().config_path(), &self.config);
         }
-    }
-
-    pub(crate) fn sync_signer_settings(&mut self) {
-        self.config.signer_mode = self.signer_mode_draft;
-        self.config.signer_url = self.signer_url_input.trim().to_owned();
-        self.persist_config_if_writable();
-        let _ = self.core.try_send_command(CoreCommand::UpdateSignerSettings {
-            mode: self.config.signer_mode,
-            signer_url: self.config.signer_url.clone(),
-        });
     }
 
     pub(crate) fn persist_layout(&mut self) {
@@ -370,6 +346,14 @@ impl TtlApp {
                         .try_send_command(CoreCommand::UpdateAutoModConfig { config: cfg });
                     self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
                 }
+                UiAction::ApplyModerationConfig(mod_cfg) => {
+                    self.config.moderation = mod_cfg.clone();
+                    self.persist_config_if_writable();
+                    let _ = self
+                        .core
+                        .try_send_command(CoreCommand::UpdateModerationConfig { config: mod_cfg });
+                    self.status_toast = Some(self.i18n.t("toolbar.settings_saved").to_owned());
+                }
                 UiAction::ApplyCustomCommands(cmds) => {
                     self.config.custom_commands = cmds.clone();
                     self.persist_config_if_writable();
@@ -419,13 +403,6 @@ impl TtlApp {
                 }
             }
         }
-    }
-
-    pub(crate) fn zeroize_auth_drafts(&mut self) {
-        self.auth_session_id_draft.zeroize();
-        self.auth_target_idc_draft.zeroize();
-        self.auth_vault_passphrase_draft.zeroize();
-        self.signer_api_key_draft.zeroize();
     }
 
 }
@@ -550,7 +527,7 @@ impl eframe::App for TtlApp {
             mod_regex_draft: &mut self.mod_regex_draft,
             mod_cmd_trigger_draft: &mut self.mod_cmd_trigger_draft,
             mod_cmd_response_draft: &mut self.mod_cmd_response_draft,
-            mod_whitelist_id_draft: &mut self.mod_whitelist_id_draft,
+            mod_whitelist_handle_draft: &mut self.mod_whitelist_handle_draft,
             m4: &mut self.m4,
             m5: &mut self.m5,
             persist_config_requested: &mut persist_config_requested,
@@ -605,7 +582,6 @@ impl eframe::App for TtlApp {
 
 impl TtlApp {
     fn handle_app_exit(&mut self) {
-        self.zeroize_auth_drafts();
         if self.core.diagnostics().mode == StorageMode::ReadWrite {
             let path = self.core.paths().layout_file(&self.config.active_layout);
             let _ = save_layout(&path, &self.dock_state);
@@ -636,7 +612,7 @@ pub(crate) struct TtlTabViewer<'a> {
     pub(crate) mod_regex_draft: &'a mut String,
     pub(crate) mod_cmd_trigger_draft: &'a mut String,
     pub(crate) mod_cmd_response_draft: &'a mut String,
-    pub(crate) mod_whitelist_id_draft: &'a mut String,
+    pub(crate) mod_whitelist_handle_draft: &'a mut String,
     pub(crate) m4: &'a mut M4UiState,
     pub(crate) m5: &'a mut M5UiState,
     pub(crate) persist_config_requested: &'a mut bool,

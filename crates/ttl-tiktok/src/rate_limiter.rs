@@ -33,7 +33,8 @@ impl ActionClass {
             OutboundAction::PinComment { .. } => Self::PinComment,
             OutboundAction::MuteUser { .. }
             | OutboundAction::UnmuteUser { .. }
-            | OutboundAction::BanUser { .. } => Self::Moderation,
+            | OutboundAction::BanUser { .. }
+            | OutboundAction::UnbanUser { .. } => Self::Moderation,
         }
     }
 }
@@ -214,7 +215,8 @@ impl OutboundRateLimiter {
             }
             OutboundAction::MuteUser { .. }
             | OutboundAction::UnmuteUser { .. }
-            | OutboundAction::BanUser { .. } => {
+            | OutboundAction::BanUser { .. }
+            | OutboundAction::UnbanUser { .. } => {
                 let warning = if self.mod_queue.len() >= self.mod_queue_soft_cap {
                     Some(SystemHealthEvent {
                         subsystem: HealthSubsystem::RateLimiter,
@@ -380,6 +382,8 @@ mod tests {
         for i in 0..35 {
             let out = rl.enqueue(OutboundAction::MuteUser {
                 target_user_id: ViewerId::new(format!("u{i}")),
+                target_username: None,
+                target_nickname: None,
                 duration_sec: 60,
             });
             assert!(out.accepted);

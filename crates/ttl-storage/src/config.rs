@@ -8,23 +8,20 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy, TikTokSignerMode};
+pub use ttl_protocol::{AudioAliasBinding, MissingDevicePolicy};
 use ttl_protocol::{
     AUDIO_ALIAS_DESKTOP_MONITOR, AUDIO_ALIAS_OBS_ALERTS, AUDIO_ALIAS_VR_HEADSET, AuthBackend,
     AutoModConfig, ContextProfileConfig, CrmAutoTagConfig, CustomCommandConfig,
-    DEFAULT_BROWSER_BRIDGE_PORT, DEFAULT_OBS_HOST, DEFAULT_OBS_PORT, default_context_profiles,
+    DEFAULT_BROWSER_BRIDGE_PORT, DEFAULT_OBS_HOST, DEFAULT_OBS_PORT, ModerationConfig,
+    default_context_profiles,
 };
 
 use crate::error::{StorageError, StorageResult};
 
-/// Default EulerStream API base URL for TikTok Live WebSocket URL signing.
-pub const DEFAULT_SIGNER_URL: &str = "https://api.eulerstream.com";
-
 /// Portable application configuration stored at `./data/config.toml`.
 ///
 /// Contains only OS-agnostic, non-sensitive settings safe to share across Windows and Linux.
-/// Session credentials (`sessionid`, `tt-target-idc`), the signer API key, and the OBS WebSocket
-/// password are NEVER stored here (`R.02`).
+/// The OBS WebSocket password and addon secrets are NEVER stored here (`R.02`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -36,21 +33,17 @@ pub struct AppConfig {
     pub overlay_port: u16,
     /// Loopback port for the local Browser Bridge WebSocket server (`127.0.0.1:<port>/bridge`).
     pub bridge_port: u16,
-    /// TikTok Live connection / signature provider mode (`direct_local` default).
-    pub signer_mode: TikTokSignerMode,
-    /// Configurable HTTP signer endpoint URL (EulerStream API base or self-hosted signer).
-    pub signer_url: String,
     /// Last entered TikTok Live room `@handle`.
     pub last_room_handle: String,
     /// Thresholds for automatic Viewer CRM tags (`Regular`, `VIP`, `Troll`).
     pub crm_auto_tags: CrmAutoTagConfig,
     /// Local AutoMod anti-spam filter settings.
     pub automod: AutoModConfig,
+    /// Whitelisted moderator handles and Live Center command settings.
+    pub moderation: ModerationConfig,
     /// User-defined chat text commands (Stage 5).
     pub custom_commands: Vec<CustomCommandConfig>,
-    /// Explicit opt-in flag for authenticated TikTok outbound actions (default `false`, `R.01`).
-    pub auth_enabled: bool,
-    /// Preferred credential storage backend (`os_keyring` default, `encrypted_vault` opt-in, `R.02`).
+    /// Preferred credential storage backend for OBS/addon secrets (`os_keyring` default, `R.02`).
     pub auth_backend: AuthBackend,
     /// OBS WebSocket v5 host address (password stored strictly in keyring/vault).
     pub obs_host: String,
@@ -77,13 +70,11 @@ impl Default for AppConfig {
             active_layout: "desktop_moderation".to_owned(),
             overlay_port: 17845,
             bridge_port: DEFAULT_BROWSER_BRIDGE_PORT,
-            signer_mode: TikTokSignerMode::DirectLocal,
-            signer_url: DEFAULT_SIGNER_URL.to_owned(),
             last_room_handle: "@creator".to_owned(),
             crm_auto_tags: CrmAutoTagConfig::default(),
             automod: AutoModConfig::default(),
+            moderation: ModerationConfig::default(),
             custom_commands: Vec::new(),
-            auth_enabled: false,
             auth_backend: AuthBackend::OsKeyring,
             obs_host: DEFAULT_OBS_HOST.to_owned(),
             obs_port: DEFAULT_OBS_PORT,
